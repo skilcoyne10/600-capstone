@@ -67,7 +67,6 @@ fill_neighbors <- function(x) {
 # for now, I only filled in blanks for Station/Variable combos that had 5 or less
 # missing values, but we need to figure out what we want to do for all of the 
 # missing variables 
-# Station/Variable combos with 1-5 NAs (Events is text, so it's excluded)
 fill_targets <- na_counts %>%
   pivot_longer(-Station, names_to = "Variable", values_to = "n_NA") %>%
   filter(n_NA > 0, n_NA <= 5, Variable != "Events")
@@ -105,7 +104,6 @@ events <- c("Fog", "Hail", "Rain", "Snow", "Thunderstorm", "Tornado")
 for (e in events) {
   weather_long[[e]] <- as.integer(grepl(e, weather_long$Events, fixed = TRUE))
 }
-# Days with no event: str_detect gives NA when Events is NA, so make those 0
 weather_long <- weather_long %>%
   mutate(across(all_of(events), ~ replace_na(.x, 0L)))
 
@@ -118,7 +116,7 @@ weather_long$WindDirDegrees[weather_long$WindDirDegrees == -1] <- NA
 
 ## clean up cloud cover
 
-weather_long$CloudCover <- ceiling(weather_long$CloudCover)
+weather_long$CloudCover <- ceiling(weather_long$CloudCover) # if we want this to be categorical?
 weather_long$CloudCover[weather_long$CloudCover < 0 | weather_long$CloudCover > 8] <- NA
 
 ## gust and wind
