@@ -1,3 +1,7 @@
+library(dplyr)
+library(tidyr)
+library(readr)
+library(airportr)
 
 ## load csv
 
@@ -24,7 +28,12 @@ weather_long <- weather %>%
 
 weather_long <- weather_long %>% arrange(Station, Date)
 
+weather_long <- weather_long %>% rename(Mean.Dew.PointF = MeanDew.PointF)
+weather_long <- weather_long %>% rename(Min.Dew.PointF = Min.DewpointF)
+
 ## fill in missing values when appropriate
+# this is just an initial trial run of closing small holes
+# we need to decide on an approach we want to use for this
 
 weather_long <- weather_long %>%
   mutate(PrecipitationIn = replace_na(PrecipitationIn, 0))
@@ -111,4 +120,17 @@ weather_long$WindDirDegrees[weather_long$WindDirDegrees == -1] <- NA
 
 weather_long$CloudCover <- ceiling(weather_long$CloudCover)
 weather_long$CloudCover[weather_long$CloudCover < 0 | weather_long$CloudCover > 8] <- NA
+
+## gust and wind
+weather_long$Max.Gust.SpeedMPH[weather_long$Max.Gust.SpeedMPH > 999] <- NA
+weather_long$Max.Wind.SpeedMPH[weather_long$Max.Wind.SpeedMPH > 999] <- NA
+
+## decisions to make
+
+# what to do with days where min, mean, max temp do not agree?
+# what to do with days with really high gusts?
+# what to do with days where max gust is lowered than max wind?
+# what to do with days where mean wind speed is higher than max wind speed?
+# what to do with days where min, mean, max hum do not agree?
+# 
 
