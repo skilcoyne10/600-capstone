@@ -1,0 +1,1307 @@
+---
+title: "STATS 600 Capstone"
+author: "Natalie Thacker"
+date: "2026-11-20"
+output: pdf_document
+---
+
+```{r}
+library(readr)
+library(tidyverse)
+library(dplyr)
+library(astsa)
+```
+
+```{r}
+setwd("/Users/nathack/Downloads")
+
+## load csv
+
+weather <- read_csv(
+  "weather.csv",
+  col_types = cols(.default = col_character())   # avoid type conflicts when stacking
+)
+
+## Format data so each airport doesn't have its own column
+
+weather_long <- weather %>%
+  rename(Date = 1) %>% # first column has a blank header
+  pivot_longer(
+    cols = -Date,
+    names_to = c("Station", ".value"),
+    names_pattern = "^([A-Z]{3})_(.*)$" # e.g. TUS_Min.VisibilityMiles -> TUS, Min.VisibilityMiles
+  ) %>%
+  mutate(
+    Date    = as.Date(Date),  # base R handles "2005-1-1"
+    Station = factor(Station),
+    PrecipitationIn = if_else(PrecipitationIn == "T", "0.0001", PrecipitationIn) # "T" = trace
+  ) %>%
+  type_convert()  
+
+weather_long <- weather_long %>% arrange(Station, Date)
+
+weather_long <- weather_long %>% rename(Mean.Dew.PointF = MeanDew.PointF)
+weather_long <- weather_long %>% rename(Min.Dew.PointF = Min.DewpointF)
+
+## fill in missing values when appropriate
+# this is just an initial trial run of closing small holes
+# we need to decide on an approach we want to use for this
+
+weather_long <- weather_long %>%
+  mutate(PrecipitationIn = replace_na(PrecipitationIn, 0))
+
+# Count of NAs: one row per Station, one column per variable
+na_counts <- weather_long %>%
+  group_by(Station) %>%
+  summarise(across(-Date, ~ sum(is.na(.x))), .groups = "drop")
+
+na_long <- na_counts %>%
+  pivot_longer(-Station, names_to = "Variable", values_to = "n_NA") %>%
+  filter(n_NA > 0, Variable != "Events") %>%
+  arrange(desc(n_NA))
+
+# function to fill with neighboring days
+fill_neighbors <- function(x) {
+  idx <- which(is.na(x))
+  obs <- which(!is.na(x))
+  if (length(idx) == 0 || length(obs) == 0) return(x)
+  out <- x
+  for (i in idx) {
+    prev <- obs[obs < i]
+    nxt  <- obs[obs > i]
+    p <- if (length(prev)) x[max(prev)] else NA
+    n <- if (length(nxt))  x[min(nxt)]  else NA
+    out[i] <- mean(c(p, n), na.rm = TRUE)
+  }
+  out
+}
+
+# for now, I only filled in blanks for Station/Variable combos that had 5 or less
+# missing values, but we need to figure out what we want to do for all of the 
+# missing variables 
+fill_targets <- na_counts %>%
+  pivot_longer(-Station, names_to = "Variable", values_to = "n_NA") %>%
+  filter(n_NA > 0, n_NA <= 5, Variable != "Events")
+
+# Make sure rows are in time order within each station
+weather_long <- weather_long %>% arrange(Station, Date)
+
+# Fill in only those combos
+for (k in seq_len(nrow(fill_targets))) {
+  s <- as.character(fill_targets$Station[k])
+  v <- fill_targets$Variable[k]
+  rows <- weather_long$Station == s
+  weather_long[[v]][rows] <- fill_neighbors(weather_long[[v]][rows])
+}
+rm(s, v, rows, k)
+
+## handle weird temperatures
+
+idx <- which(weather_long$Max.TemperatureF > 150 | weather_long$Max.TemperatureF < -50)
+weather_long$Max.TemperatureF[idx] <- NA
+weather_long$Max.TemperatureF <- fill_neighbors(weather_long$Max.TemperatureF)
+
+idx <- which(weather_long$Min.TemperatureF > 150 | weather_long$Min.TemperatureF < -50)
+weather_long$Min.TemperatureF[idx] <- NA
+weather_long$Min.TemperatureF <- fill_neighbors(weather_long$Min.TemperatureF)
+
+idx <- which(weather_long$Mean.TemperatureF > 150 | weather_long$Mean.TemperatureF < -50)
+weather_long$Mean.TemperatureF[idx] <- NA
+weather_long$Mean.TemperatureF <- fill_neighbors(weather_long$Mean.TemperatureF)
+
+## clean up Events col to be more informative
+
+events <- c("Fog", "Hail", "Rain", "Snow", "Thunderstorm", "Tornado")
+
+for (e in events) {
+  weather_long[[e]] <- as.integer(grepl(e, weather_long$Events, fixed = TRUE))
+}
+weather_long <- weather_long %>%
+  mutate(across(all_of(events), ~ replace_na(.x, 0L)))
+
+weather_long$Events <- NULL
+rm(events, e)
+
+## clean up wind direction
+
+weather_long$WindDirDegrees[weather_long$WindDirDegrees == -1] <- NA
+
+## clean up cloud cover
+
+weather_long$CloudCover <- ceiling(weather_long$CloudCover) # if we want this to be categorical?
+weather_long$CloudCover[weather_long$CloudCover < 0 | weather_long$CloudCover > 8] <- NA
+
+## gust and wind
+weather_long$Max.Gust.SpeedMPH[weather_long$Max.Gust.SpeedMPH > 999] <- NA
+weather_long$Max.Wind.SpeedMPH[weather_long$Max.Wind.SpeedMPH > 999] <- NA
+
+## decisions to make
+
+# what to do with days where min, mean, max temp do not agree?
+# what to do with days with really high gusts?
+# what to do with days where max gust is lowered than max wind?
+# what to do with days where mean wind speed is higher than max wind speed?
+# what to do with days where min, mean, max hum do not agree?
+```
+
+```{r}
+weather_long %>%
+  filter(is.na(CloudCover)) %>%
+  group_by(Station) %>%
+  summarise(n())
+
+weather_long_NArm <- weather_long %>%
+  filter(Station != "ORD" & Station != "TTN")
+```
+
+```{r}
+# Swap max and mean wind speeds when mean>max (about 96 cases)
+weather_NArm <- weather_long_NArm %>%
+  mutate(
+    new_mean = ifelse(Mean.Wind.SpeedMPH > Max.Wind.SpeedMPH,
+                      Max.Wind.SpeedMPH, Mean.Wind.SpeedMPH),
+    Max.Wind.SpeedMPH = ifelse(Mean.Wind.SpeedMPH > Max.Wind.SpeedMPH,
+                          Mean.Wind.SpeedMPH, Max.Wind.SpeedMPH),
+    Mean.Wind.SpeedMPH = new_mean
+  ) %>%
+  dplyr::select(-new_mean)
+```
+
+```{r}
+# Remove LCK -- Precipitation In = 0 (Not accurate for Columbus)
+weather_NArm <- weather_NArm %>%
+  filter(Station != "LCK")
+```
+
+```{r}
+# Other covariates with mean > max
+## Humidity - 2 cases (swapped)
+## Temperature - 11 cases (swapped)
+## Dew Point, Sea Level, Visibility - 0 cases 
+
+weather_NArm <- weather_NArm %>%
+  mutate(
+    new_mean = ifelse(Mean.Humidity > Max.Humidity,
+                      Max.Humidity, Mean.Humidity),
+    Max.Humidity = ifelse(Mean.Humidity > Max.Humidity,
+                          Mean.Humidity, Max.Humidity),
+    Mean.Humidity = new_mean
+  ) %>%
+  dplyr::select(-new_mean)
+```
+
+```{r}
+weather_NArm <- weather_NArm %>%
+  mutate(
+    new_mean = ifelse(Mean.TemperatureF > Max.TemperatureF,
+                      Max.TemperatureF, Mean.TemperatureF),
+    Max.TemperatureF = ifelse(Mean.TemperatureF > Max.TemperatureF,
+                          Mean.TemperatureF, Max.TemperatureF),
+    Mean.TemperatureF = new_mean
+  ) %>%
+  dplyr::select(-new_mean)
+```
+
+```{r}
+# Remove Max Gust Speed -  21,748 missing out of 346,940 rows
+
+weather_NArm %>%
+  summarise(across(everything(), ~ sum(is.na(.))))
+
+weather_NArm <- weather_NArm %>%
+  dplyr::select(-Max.Gust.SpeedMPH)
+```
+
+```{r}
+# Inspect remaining missing covariates
+
+weather_NArm %>%
+  group_by(Station) %>% 
+  summarise(across(everything(), ~ sum(is.na(.)))) 
+```
+
+```{r}
+# Check to see if the events have reasonable proportions of 0s/1s
+
+weather_events <- c("Rain", "Fog", "Snow", "Hail", 
+                    "Thunderstorm", "Tornado")
+
+weather_NArm %>%
+  group_by(Station) %>%
+  summarise(
+    across(all_of(weather_events), ~ mean(., na.rm = TRUE)),
+    .groups = "drop"
+  )
+```
+
+```{r}
+# Fog
+
+weather_NArm %>%
+  group_by(Station) %>%
+  summarise("Fog_prop"=mean(Fog, na.rm=T)) %>%
+  arrange(Fog_prop)
+```
+
+```{r}
+# Rain
+
+weather_NArm %>%
+  group_by(Station) %>%
+  summarise("Rain_prop"=mean(Rain, na.rm=T)) %>%
+  arrange(Rain_prop)
+```
+
+```{r}
+# Snow
+
+weather_NArm %>%
+  group_by(Station) %>%
+  summarise("Snow_prop"=mean(Snow, na.rm=T)) %>%
+  arrange(Snow_prop)
+
+# Airports with 0 snow recorded - Key West, Fort Lauderdale, Los Angeles, Orlando
+# Miami, Oakland, Phoenix, San Diego, San Francisco, Tallahassee -- reasonable
+```
+
+```{r}
+# Thunderstorm
+
+weather_NArm %>%
+  group_by(Station) %>%
+  summarise("Thunder_prop"=mean(Thunderstorm, na.rm=T)) %>%
+  arrange(Thunder_prop)
+```
+
+```{r}
+# Tornado
+
+weather_NArm %>%
+  group_by(Station) %>%
+  summarise("Tornado_prop"=mean(Tornado, na.rm=T)) %>%
+  arrange(Tornado_prop)
+```
+
+```{r}
+# Hail
+
+weather_NArm %>%
+  group_by(Station) %>%
+  summarise("Hail_prop"=mean(Hail, na.rm=T)) %>%
+  arrange(Hail_prop)
+```
+
+```{r}
+# Another check for weird values
+
+summary(weather_NArm)
+```
+
+```{r}
+# UIUC airport with a precipitation in of 999 on 02/06/2011 - replace with average of neighboring days 
+
+weather_NArm <- weather_NArm %>%
+  mutate(
+    neighbor_avg = (lag(PrecipitationIn)+lead(PrecipitationIn))/2,
+    PrecipitationIn = ifelse(PrecipitationIn > 900, neighbor_avg, PrecipitationIn)
+  ) %>%
+  select(-neighbor_avg)
+```
+
+# EDA Plots
+
+```{r}
+colnames(weather_NArm)
+```
+
+```{r}
+library(corrplot)
+```
+
+```{r}
+weather_quantitative <- weather_NArm %>%
+  dplyr::select(Mean.TemperatureF, Mean.Dew.PointF, Mean.Humidity,
+                Mean.Sea.Level.PressureIn, Mean.VisibilityMiles,
+                Mean.Wind.SpeedMPH, PrecipitationIn,
+                WindDirDegrees)
+
+weather_quant_NArm <- na.omit(weather_quantitative)
+```
+
+```{r}
+pairs(weather_quant_NArm)
+```
+
+```{r}
+weather_cor <- cor(weather_quant_NArm)
+corrplot(weather_cor)
+```
+
+```{r}
+# Temperature and dew point almost perfectly correlated
+# Humidity and visibility moderately correlated -- other pairwise correlations fairly weak
+```
+
+```{r}
+# Getting information from neighboring airports
+
+stns <- levels(weather_NArm$Station)
+
+station_locations <- airportr::airports %>%
+  filter(IATA %in% stns) %>%
+  select(Station = IATA, Name, City, Country, Latitude, Longitude, Altitude, Timezone)
+
+setdiff(stns, station_locations$Station)   # any codes not found
+
+new_row <- data.frame(Station = "AIY", Name = "Atlantic City Municipal Airport (Bader Field)", 
+                      City = "Atlantic City", Country = "United States", 
+                      Latitude = 39.36000, Longitude = -74.45611, Altitude = 8, # ft MSL
+                      Timezone = "American/New_York")
+station_locations <- rbind(station_locations, new_row)
+
+new_row <- data.frame(Station = "UNV", Name = "State College Regional Airport", 
+                      City = "State College", Country = "United States", 
+                      Latitude = 40.85000, Longitude = -77.84758, Altitude = 1231.3, # ft MSL
+                      Timezone = "American/New_York")
+station_locations <- rbind(station_locations, new_row)
+rm(new_row, stns)
+```
+
+# Detroit Seasonal Patterns Exploration
+
+```{r}
+detroit <- weather_NArm %>%
+  filter(Station=="DTW")
+```
+
+```{r}
+plot(detroit$Min.TemperatureF, ylim=c(-20,100))
+lines(detroit$Mean.TemperatureF, col="red", type="o")
+lines(detroit$Max.TemperatureF, col="blue", type="o")
+```
+
+```{r}
+plot(detroit$Min.Humidity, ylim=c(0,120))
+lines(detroit$Mean.Humidity, col="red", type="o")
+lines(detroit$Max.Humidity, col="blue", type="o")
+```
+
+```{r}
+plot(detroit$Min.Dew.PointF)
+lines(detroit$Mean.Dew.PointF, col="red", type="o")
+lines(detroit$Max.Dew.PointF, col="blue", type="o")
+```
+
+```{r}
+plot(detroit$Min.Sea.Level.PressureIn)
+lines(detroit$Mean.Sea.Level.PressureIn, col = "red", type="o")
+lines(detroit$Max.Sea.Level.PressureIn, col="blue", type="o")
+```
+
+# Determine Appropriate Sin/Cos Curves
+
+```{r}
+weather_df <- station_locations %>%
+  left_join(weather_NArm, by = "Station") %>%
+  filter(!is.na(Date))
+```
+
+```{r}
+wx <- weather_df %>% mutate(Date = as.Date(Date),
+  Hum.Range   = Max.Humidity - Min.Humidity, # Try using range as covariate in lasso instead of min, mean, and max
+  Press.Range = Max.Sea.Level.PressureIn - Min.Sea.Level.PressureIn,
+  Dew.Range = Max.Dew.PointF - Min.Dew.PointF,
+  Visibility.Range = Max.VisibilityMiles - Min.VisibilityMiles,
+  Wind.sin = sin(WindDirDegrees*pi/180), Wind.cos = cos(WindDirDegrees*pi/180)) # Make wind direction circular 
+```
+
+```{r}
+season_basis <- function(dates, K. = K) {
+  doy <- yday(dates); t <- as.numeric(dates - as.Date("2005-01-01")) / 365.25
+  S <- do.call(cbind, lapply(1:K., function(k) cbind(sin(2*pi*k*doy/365.25), cos(2*pi*k*doy/365.25))))
+  colnames(S) <- paste0(rep(c("s","c"), K.), rep(1:K., each = 2))
+  cbind(trend = t, S)
+}
+
+d_train <- filter(wx, year(Date) < 2014)
+```
+
+```{r}
+test_airports <- c("ABQ","ATL","BOS","DEN","DFW","DLH","DTW","EYW","IAD","LAN","LAX","SEA","SFO","SLC","TVC")
+targets <- c("Max.TemperatureF","Mean.TemperatureF","Min.TemperatureF")
+```
+
+```{r}
+# Choose shape parameter by BIC
+
+K_bic <- sapply(test_airports, function(st) {
+  df <- filter(d_train, Station==st) 
+  sapply(1:6, function(k) BIC(lm(wx$Mean.TemperatureF~season_basis(wx$Date, k))))
+})
+
+apply(K_bic,2,which.min)
+
+# Use K=6 for the shape
+```
+
+```{r}
+# Examine fit for a few test airports
+## Detroit
+
+detroit_df <- d_train %>%
+  filter(Station=="DTW")
+
+fitted1 <- lm(detroit_df$Mean.TemperatureF~season_basis(detroit_df$Date,6))
+
+plot(detroit_df$Mean.TemperatureF)
+lines(fitted1$fitted.values, col="red")
+```
+
+```{r}
+## Los Angeles
+
+lax_df <- d_train %>%
+  filter(Station == "LAX") 
+
+fitted2 <- lm(lax_df$Mean.TemperatureF~season_basis(lax_df$Date,6))
+
+plot(lax_df$Mean.TemperatureF)
+lines(fitted2$fitted.values, col = "red")
+```
+
+```{r}
+## Boston
+
+bos_df <- d_train %>%
+  filter(Station == "BOS") 
+
+fitted3 <- lm(bos_df$Mean.TemperatureF~season_basis(bos_df$Date,6))
+
+plot(bos_df$Mean.TemperatureF)
+lines(fitted3$fitted.values, col = "red")
+```
+
+```{r}
+## Atlanta 
+
+atl_df <- d_train %>%
+  filter(Station == "ATL") 
+
+fitted4 <- lm(atl_df$Mean.TemperatureF~season_basis(atl_df$Date,6))
+
+plot(atl_df$Mean.TemperatureF)
+lines(fitted4$fitted.values, col = "red")
+```
+
+```{r}
+# Curves appear to be a reasonable fit across different regions (Detroit-Midwest, Boston-Northeast, LA-West, Atlanta-Southeast)
+```
+
+# Fit ARMA model for residuals -- determine autocorrelation structure beyond seasonality
+
+```{r}
+# Determine ARMA(p,q) orders 
+## Detroit
+resid1 <- resid(fitted1)
+acf(resid1)
+pacf(resid1)
+
+## ACF tails off, PACF cuts off
+```
+
+```{r}
+## LA
+resid2 <- resid(fitted2)
+acf(resid2)
+pacf(resid2)
+```
+
+```{r}
+## Boston
+resid3 <- resid(fitted3)
+acf(resid3)
+pacf(resid3)
+```
+
+```{r}
+## Atlanta
+
+resid4 <- resid(fitted4)
+acf(resid4)
+pacf(resid4)
+```
+
+```{r}
+# Candidate orders
+
+## PACF seems to cut off at lag 3 -- AR(3)
+## ACF tails off -- try MA(0), MA(1)
+```
+
+```{r}
+# Variance by month -- highest in January, lowest in August
+
+tapply(resid1^2, month(detroit_df$Date),mean)
+tapply(resid2^2, month(lax_df$Date),mean)
+tapply(resid3^2, month(bos_df$Date),mean)
+tapply(resid4^2, month(atl_df$Date),mean)
+```
+
+```{r}
+# Reasonable Diagnostics for ARMA(3,0) -- AR(3)
+resid1_arma30 <- sarima(resid1, p=3,d=0,q=0)
+```
+
+```{r}
+# Reasonable Diagnostics for ARMA(3,1)
+resid1_arma31 <- sarima(resid1, p=3,d=0,q=1)
+```
+
+```{r}
+resid1_arma20 <- sarima(resid1, p=2,d=0,q=0)
+# Fails Ljung-Box -- Need AR(3)
+```
+
+```{r}
+resid1_arma32 <- sarima(resid1, p=3,d=0,q=2) # Ljung-Box fails
+```
+
+```{r}
+resid1_arma30$AIC; resid1_arma30$BIC
+```
+
+```{r}
+resid1_arma31$AIC; resid1_arma31$BIC
+```
+
+```{r}
+# Reasonable Diagnostics for ARMA(3,0) -- AR(3)
+resid2_arma30 <- sarima(resid2, p=3,d=0,q=0)
+```
+
+```{r}
+# Reasonable Diagnostics for ARMA(3,1)
+resid2_arma31 <- sarima(resid2, p=3,d=0,q=1)
+```
+
+```{r}
+resid2_arma30$AIC; resid2_arma30$BIC
+```
+
+```{r}
+resid2_arma31$AIC; resid2_arma31$BIC
+```
+
+```{r}
+# Reasonable Diagnostics for ARMA(3,0) -- AR(3)
+resid3_arma30 <- sarima(resid3, p=3,d=0,q=0)
+```
+
+```{r}
+# Reasonable Diagnostics for ARMA(3,1) 
+resid3_arma31 <- sarima(resid3, p=3,d=0,q=1)
+```
+
+```{r}
+resid3_arma30$AIC
+resid3_arma30$BIC
+```
+
+```{r}
+resid3_arma31$AIC
+resid3_arma31$BIC
+```
+
+```{r}
+# AR(3) fails Ljung-Box
+resid4_arma30 <- sarima(resid4, p=3,d=0,q=0)
+```
+
+```{r}
+# ARMA(3,1) looks a bit better
+resid4_arma31 <- sarima(resid4, p=3,d=0,q=1)
+```
+
+```{r}
+# Choose ARMA(3,1) to model errors from seasonality curve
+```
+
+# Weighting Closest Neighbors by Haversine Distance
+
+```{r}
+hav_dist <- function(lat, lon) {
+  la <- lat*pi/180
+  lo <- lon*pi/180
+  a <- sin(outer(la,la,"-")/2)^2+outer(cos(la),cos(la))*sin(outer(lo,lo,"-")/2)^2
+  2*6371*asin(sqrt(a))
+}
+```
+
+```{r}
+# Compute haversine distance for each pair of airports
+
+stations <- sort(unique(weather_df$Station))
+coords <- station_locations %>%
+  filter(Station %in% stations) %>%
+  distinct(Station, .keep_all=TRUE) %>%
+  dplyr::select(Station, lat=Latitude, lon=Longitude)
+
+coords <- coords[match(stations, coords$Station), ]
+
+stopifnot(nrow(coords) == length(stations), !anyNA(coords$lat), !anyNA(coords$lon))
+
+D <- hav_dist(coords$lat, coords$lon)
+dimnames(D) <- list(stations, stations)
+```
+
+```{r}
+# Weight close airports 
+# D - haversine distance between 2 airports
+# bw - bandwidth -- how quickly an airport fades from another with distance
+# weight on neighbor j for airport i is given by: 
+# w_{ij} = exp(-1/2 * (d_{ij}/bw)^2)
+
+weights <- function(D, bw, avail=rownames(D)) {
+  W <- exp(-0.5*(D/bw)^2)
+  diag(W) <- 0
+  
+  W[, !(colnames(W) %in% avail)] <- 0
+  W/(rowSums(W)+0.05)
+}
+```
+
+```{r}
+targets <- c("Max.TemperatureF","Mean.TemperatureF","Min.TemperatureF")
+```
+
+```{r}
+# Determine distance weights -- correlation of resids vs distance
+
+R <- d_train %>%
+  group_by(Station) %>%
+  mutate(r=resid(lm(Mean.TemperatureF~season_basis(Date,6),
+                    na.action=na.exclude))) %>%
+  ungroup() %>%
+  select(Date, Station, r) %>%
+  pivot_wider(names_from = Station, values_from=r)
+
+C <- cor(as.matrix(R[,stations]), use = "pairwise.complete.obs")
+plot(D[upper.tri(D)], C[upper.tri(C)], xlab="km",ylab="residual correlation")
+
+# Correlation dips below 0.50 after about 500km -- weight neighbors within this range higher
+## Example - Cleveland's highest weighted neighbors: Columbus, Pittsburgh, Detroit, Buffalo, Chicago
+```
+
+```{r}
+# Look for potentially relevant predictors -- resids vs covariates plots
+## Dew Point
+
+plot(detroit_df$Mean.Dew.PointF, resid1)
+plot(lax_df$Mean.Dew.PointF, resid2)
+plot(bos_df$Mean.Dew.PointF, resid3)
+
+# Moderately strong correlation for detroit/boston, uncorrelated for la
+```
+
+```{r}
+det_dew_range <- detroit_df$Max.Dew.PointF-detroit_df$Min.Dew.PointF
+plot(det_dew_range, resid1)
+# Weaker than mean
+```
+
+```{r}
+bos_dew_range <- bos_df$Max.Dew.PointF-bos_df$Min.Dew.PointF
+plot(bos_dew_range, resid3)
+# Weaker than mean
+```
+
+```{r}
+## Humidity
+
+plot(detroit_df$Mean.Humidity, resid1)
+plot(lax_df$Mean.Humidity, resid2)
+plot(bos_df$Mean.Humidity, resid3)
+
+# Uncorrelated for all 3
+```
+
+```{r}
+det_hum_range <- detroit_df$Max.Humidity-detroit_df$Min.Humidity
+plot(det_hum_range, resid1)
+# Similar relationship to mean humidity
+```
+
+```{r}
+## Wind Speed
+
+plot(detroit_df$Mean.Wind.SpeedMPH, resid1)
+plot(lax_df$Mean.Wind.SpeedMPH, resid2)
+plot(bos_df$Mean.Wind.SpeedMPH, resid3)
+```
+
+```{r}
+## Sea Level
+
+plot(detroit_df$Mean.Sea.Level.PressureIn, resid1)
+plot(lax_df$Mean.Sea.Level.PressureIn, resid2)
+plot(bos_df$Mean.Sea.Level.PressureIn, resid3)
+```
+
+```{r}
+ggplot(detroit_df, aes(x=as.factor(Rain),y=resid1))+
+  geom_boxplot()
+
+ggplot(lax_df, aes(x=as.factor(Rain),y=resid2))+
+  geom_boxplot()
+
+ggplot(bos_df, aes(x=as.factor(Rain),y=resid3))+
+  geom_boxplot()
+```
+
+```{r}
+ggplot(detroit_df, aes(x=as.factor(Snow),y=resid1))+
+  geom_boxplot()
+
+ggplot(lax_df, aes(x=as.factor(Snow),y=resid2))+
+  geom_boxplot()
+
+ggplot(bos_df, aes(x=as.factor(Snow),y=resid3))+
+  geom_boxplot()
+```
+
+```{r}
+# Set weighting threshold at 500km
+W <- weights(D, bw=500)
+```
+
+# Combining Seasonal+ARMA model with covariates
+
+```{r}
+# Model Steps
+## Train on 2005-2013, validate with 2014 -- discuss using leave-one-year-out CV
+
+## Weighted airports by neighbor distance (airports within 500km weighted higher)
+
+## Seasonal curve + ARMA(3,1) error -- computed for each airport and each target -- Sin, Cos curves and trend give normal temps and ARMA gives departures
+
+## Fit seasonal+ARMA on first 15 days, use to predict days 16-20
+
+## Compare actual 16-20 temperatures with the fit -- adding in covariates+neigbors to serve as a correction term
+
+## Before LASSO, collapse into a one row summary - deviation of day 15 from the average (days 1-15), change from day 14 to day 15, fraction of events days 1-15 (snow, rain, fog, etc.) -- one row per airport per year/month
+
+## Compute the weighted average of neighboring airports covariates
+
+## Using leave-one-year-out CV, apply LASSO to the covariates (Error~Covariates) -- pooled across airports
+
+## Predict a new year
+```
+
+```{r}
+library(forecast)
+```
+
+```{r}
+full_series <- function(df, v) {
+  g <- data.frame(Date = seq(min(df$Date), max(df$Date),by="day"))
+  left_join(g, df[, c("Date", v)], by="Date")
+}
+
+fits <- list() # Get fit for each airport and target (min/mean/max temps)
+for (st in test_airports) {
+  fits[[st]] <- list()
+  for (tv in targets) {
+    g <- full_series(filter(d_train, Station==st), tv)
+    fits[[st]][[tv]] <- Arima(g[[tv]], order = c(3,0,1), xreg = season_basis(g$Date,6))
+  }
+}
+
+# Original model - Sin/Cos curve + ARMA(3,1) errors
+origin_fc <- function(fit, dates15, y15, h=5) {
+  refit <- Arima(y15, model=fit, xreg = season_basis(dates15, 6))
+  as.numeric(forecast(refit,h=h, xreg=season_basis(max(dates15)+1:h, 6))$mean)
+}
+```
+
+```{r}
+# Check fit and diagnostics for test airports before adding in neighbors and covariates
+
+## Detroit
+
+fit_det_mean <- fits[["DTW"]][["Mean.TemperatureF"]]
+fit_det_mean
+checkresiduals(fit_det_mean)
+```
+
+```{r}
+# Inspect Detroit fit
+plot(detroit_df$Mean.TemperatureF)
+lines(fit_det_mean$fitted, col="red")
+```
+
+```{r}
+# LA
+
+fit_lax_mean <- fits[["LAX"]][["Mean.TemperatureF"]]
+fit_lax_mean
+checkresiduals(fit_lax_mean)
+```
+
+```{r}
+# Inspect LA fit
+plot(lax_df$Mean.TemperatureF)
+lines(fit_lax_mean$fitted, col="red")
+```
+
+```{r}
+# Boston
+
+fit_bos_mean <- fits[["BOS"]][["Mean.TemperatureF"]]
+fit_bos_mean
+checkresiduals(fit_bos_mean)
+```
+
+```{r}
+plot(bos_df$Mean.TemperatureF)
+lines(fit_bos_mean$fitted, col="red")
+```
+
+```{r}
+diag_tab <- bind_rows(lapply(test_airports, function(st) bind_rows(lapply(targets, function(tv) {
+  f <- fits[[st]][[tv]]
+  tibble(Station = st, v = tv, resid_sd = sqrt(f$sigma2), aic = f$aic,
+         lb_p = Box.test(resid(f), lag = 20, type = "Ljung-Box", fitdf = 4)$p.value)
+}))))
+
+diag_tab # Gives Ljung-Box test p-value for each airport and target -- < 0.05 suggests autocorrelation - Find a few models that fail (mostly for min temp) but overall seems to fit well
+```
+
+```{r}
+library(dplyr); library(tidyr); library(lubridate); library(forecast); library(glmnet)
+
+test_airports <- c("ABQ","ATL","BOS","DEN","DFW","DLH","DTW","EYW","IAD","LAN","LAX","SEA","SFO","SLC","TVC")
+targets <- c("Max.TemperatureF","Mean.TemperatureF","Min.TemperatureF")
+K <- 6; arma_order <- c(3,0,1)
+
+binary <- c("Fog","Rain","Snow","Thunderstorm")  # removed hail/tornado - rare events
+
+quant_vars  <- c("Mean.Humidity","Mean.Dew.PointF", "Mean.Sea.Level.PressureIn","Wind.sin","Wind.cos","CloudCover", "PrecipitationIn") 
+# Try some different combos here -- min/mean/max includes a lot of covariates, maybe just mean?
+
+wx <- wx %>% mutate(Date = as.Date(Date),
+  Wind.sin = sin(WindDirDegrees*pi/180), Wind.cos = cos(WindDirDegrees*pi/180),   # degrees are circular
+  CloudCover = as.numeric(as.character(CloudCover)))
+
+yrs <- sort(unique(year(wx$Date)))    
+d_train <- filter(wx, year(Date) < 2013)    
+d_fit   <- filter(d_train, !(year(Date) %in% tail(sort(unique(year(d_train$Date))), 2)))
+d_hold  <- filter(d_train,   year(Date) %in% tail(sort(unique(year(d_train$Date))), 2))
+```
+
+```{r}
+# Functions used throughout model 
+
+season_basis <- function(dates, K. = K) {
+  doy <- yday(dates); t <- as.numeric(dates - as.Date("2005-01-01")) / 365.25
+  S <- do.call(cbind, lapply(1:K., function(k) cbind(sin(2*pi*k*doy/365.25), cos(2*pi*k*doy/365.25))))
+  colnames(S) <- paste0(rep(c("s","c"), K.), rep(1:K., each = 2))
+  cbind(trend = t, S)
+}
+
+full_series <- function(df, v) {
+  g <- data.frame(Date = seq(min(df$Date), max(df$Date), by = "day"))
+  left_join(g, df[, c("Date", v)], by = "Date")
+}
+
+origin_fc <- function(fit, dates15, y15, h = 5) {
+  refit <- Arima(y15, model = fit, xreg = season_basis(dates15, 6))
+  as.numeric(forecast(refit, h = h, xreg = season_basis(max(dates15) + 1:h,6))$mean)
+}
+
+make_rows <- function(dat, fits) {  # ARMA forecasts vs actuals, training blocks
+  rows <- list()
+  for (st in test_airports) {
+    dst <- dat %>% filter(Station == st) %>% mutate(yr = year(Date), mo = month(Date), dom = mday(Date))
+    for (tv in targets) for (y in unique(dst$yr)) for (m in 1:12) {
+      b15 <- filter(dst, yr == y, mo == m, dom <= 15) %>% arrange(Date)
+      act <- filter(dst, yr == y, mo == m, dom >= 16, dom <= 20) %>% arrange(Date)
+      if (nrow(b15) != 15 || nrow(act) != 5) next
+      rows[[length(rows)+1]] <- tibble(Station = st, v = tv, yr = y, mo = m, h = 1:5,
+        fc = origin_fc(fits[[st]][[tv]], b15$Date, b15[[tv]]), actual = act[[tv]])
+    }}
+  bind_rows(rows)
+}
+
+make_F <- function(w) { # Creates one row summary for each airport, each month -- deviation from average over first 15 days, and change from day 14
+  
+  w %>% mutate(across(all_of(binary), ~ as.numeric(as.character(.x)))) %>%
+    mutate(yr = year(Date), mo = month(Date)) %>% filter(mday(Date) <= 15) %>%
+    group_by(Station, yr, mo) %>% arrange(Date, .by_group = TRUE) %>% filter(n() == 15) %>%
+    summarise(
+      across(all_of(c(targets, quant_vars)),
+             list(dev = ~ last(.x) - mean(.x, na.rm = TRUE), chg = ~ last(.x) - nth(.x, -2)),
+             .names = "{.col}.{.fn}"),
+      across(all_of(binary), list(last = ~ last(.x), frac = ~ mean(.x, na.rm = TRUE)),
+             .names = "{.col}.{.fn}"),
+      .groups = "drop") %>%
+    mutate(across(where(is.numeric), ~ ifelse(is.finite(.x), .x, 0)))
+}
+
+nbr_vars <- c(paste0(targets, ".dev"), "Mean.Dew.PointF.dev",
+              "Mean.Sea.Level.PressureIn.dev",
+              "PrecipitationIn.dev", "Wind.cos.dev", "Wind.sin.dev") # neighbor covariates - deviations from avg dew point, sea level, precipitation, wind directions
+
+add_nbr <- function(F, W) { # Weight covariates for neighboring airports -- what all should we include here?
+  N <- F %>% group_by(yr, mo) %>% group_modify(~ {
+    M <- matrix(0, nrow(W), length(nbr_vars), dimnames = list(rownames(W), nbr_vars))
+    M[match(.x$Station, rownames(W)), ] <- as.matrix(.x[, nbr_vars])
+    out <- as.data.frame(W %*% M); names(out) <- paste0("nbr_", nbr_vars)
+    cbind(Station = rownames(W), out)
+  }) %>% ungroup()
+  left_join(F, N, by = c("Station", "yr", "mo"))
+}
+```
+
+```{r}
+fit_pipeline <- function(train, W) {
+  fits <- list()     # ARMA+Seasonal Model for 15 airports, 3 targets (45 fits)
+  for (st in test_airports) { fits[[st]] <- list()
+    for (tv in targets) {
+      g <- full_series(filter(train, Station == st), tv)
+      fits[[st]][[tv]] <- Arima(g[[tv]], order = arma_order, xreg = season_basis(g$Date,6))
+    }}
+  F_tr  <- add_nbr(make_F(train), W)      # Add in weights from neighboring airports
+  xcols <- setdiff(names(F_tr), c("Station", "yr", "mo"))
+  orig  <- make_rows(train, fits) %>% left_join(F_tr, by = c("Station", "yr", "mo")) %>%
+           mutate(err = actual - fc)
+  fit2 <- list() # Fit LASSO on own and neighboring covariates to correct errors from ARMA+Seasonal model
+for (tv in targets) for (hh in 1:5) {
+  dd <- orig %>% filter(v == !!tv, h == !!hh) %>% na.omit()
+  X <- as.matrix(dd[, xcols]); foldid <- as.integer(factor(dd$yr))   # leave-one-year-out CV to choose Lambda
+  best <- cv.glmnet(X, dd$err, alpha = 1, foldid = foldid)           # Fit LASSO
+  best$alpha <- 1
+  fit2[[paste(tv, hh)]] <- best
+}
+  list(fits = fits, fit2 = fit2, xcols = xcols)
+}
+```
+
+```{r}
+# LASSO ran for each prediction day 1-5 and pooled across airports
+## Inspect how often each covariate was selected
+
+## Last snow selected in all 15 (5 days, 3 targets)
+## Deviation from Day 14 humidity and change from average temperature only selected in 1/15
+
+mod <- fit_pipeline(d_train, W)
+
+coef_tab <- bind_rows(lapply(names(mod$fit2), function(k) {
+  cv <- mod$fit2[[k]]
+  b  <- as.matrix(coef(cv, s = "lambda.min"))
+  tibble(model = k, alpha = cv$alpha, term = rownames(b), coef = b[, 1])
+})) %>% filter(coef != 0, term != "(Intercept)") %>%
+  separate(model, c("target", "h"), sep = " ")
+
+coef_tab %>% count(term, sort = TRUE)
+```
+
+```{r}
+## Inspect ARMA+Seasonal coefficients for each airport and target
+
+arma_tab <- bind_rows(lapply(test_airports, function(st) bind_rows(lapply(targets, function(tv) {
+  f  <- mod$fits[[st]][[tv]]
+  se <- sqrt(diag(f$var.coef))
+  tibble(Station = st, target = tv, term = names(coef(f)), est = coef(f), se = se, z = est / se)
+}))))
+
+arma_tab %>% select(Station, target, term, est) %>%
+  pivot_wider(names_from = term, values_from = est) %>% print(n = Inf, width = Inf)
+```
+
+```{r}
+# Weights of neighboring airports for each airport
+nbr_tab <- bind_rows(lapply(test_airports, function(st) {
+  w <- sort(W[st, ], decreasing = TRUE)[1:5]
+  tibble(Station = st, neighbor = names(w), weight = round(w, 3), km = round(D[st, names(w)]))
+}))
+nbr_tab %>% print(n = Inf)
+
+round(rowSums(W[test_airports, ]), 2)
+```
+
+```{r}
+sel <- tibble(
+  model     = names(mod$fit2),
+  n_kept    = sapply(mod$fit2, function(cv) sum(as.matrix(coef(cv, s = "lambda.min"))[-1, ] != 0)),
+  mse_armax = sapply(mod$fit2, function(cv) cv$cvm[1]),
+  mse_cov   = sapply(mod$fit2, function(cv) min(cv$cvm)))
+sel
+
+# Inspect weights given to each covariate for each target (min/mean/max) -- NA indicates covariate not selected
+
+coef_tab %>%
+  mutate(col = paste0(sub(".TemperatureF", "", target), "_h", h)) %>%
+  select(term, col, coef) %>% pivot_wider(names_from = col, values_from = coef) %>%
+  arrange(term) %>% print(n = Inf, width = Inf)
+```
+
+```{r}
+# Detroit Example -- Day 2 prediction
+## ARMA+Seasonal coefficients, 5 closest airports, and covariates selected by LASSO
+## Neighboring airport precipitation and sea level pressure change appear relevant
+
+model_card <- function(mod, st, tv, hh, W, D, n_nbr = 5) {
+  cat("===", st, "|", tv, "| h =", hh, "===\n\n1) Seasonal + ARMA(3,1) coefficients\n")
+  print(round(coef(mod$fits[[st]][[tv]]), 4))
+  cat("\n2) Nearest neighbors\n")
+  w <- sort(W[st, ], decreasing = TRUE)[1:n_nbr]
+  print(data.frame(weight = round(w, 3), km = round(D[st, names(w)])))
+  cat("\n3) Lasso correction (alpha =", mod$fit2[[paste(tv, hh)]]$alpha, ")\n")
+  b <- as.matrix(coef(mod$fit2[[paste(tv, hh)]], s = "lambda.min")); b <- b[b[, 1] != 0, , drop = FALSE]
+  print(round(b[order(-abs(b[, 1])), , drop = FALSE], 4))
+}
+model_card(mod, "DTW", "Mean.TemperatureF", 2, W, D)
+```
+
+```{r}
+# Predicting Days 1-5
+predict_pipeline <- function(mod, newdata, W_new) {
+  F_new <- add_nbr(make_F(newdata), W_new)
+  nd <- newdata %>% mutate(yr = year(Date), mo = month(Date), dom = mday(Date))
+  out <- list()
+  for (st in test_airports) for (tv in targets) for (y in unique(nd$yr)) for (m in 1:12) {
+    blk <- nd %>% filter(Station == st, yr == y, mo == m, dom <= 15) %>% arrange(Date)
+    fr  <- F_new %>% filter(Station == st, yr == y, mo == m)
+    if (nrow(blk) != 15 || nrow(fr) != 1) next
+    fc   <- origin_fc(mod$fits[[st]][[tv]], blk$Date, blk[[tv]])
+    x    <- as.matrix(fr[, mod$xcols])
+    corr <- sapply(1:5, function(hh) as.numeric(predict(mod$fit2[[paste(tv, hh)]], newx = x, s = "lambda.min")))
+    out[[length(out)+1]] <- tibble(Station = st, v = tv, yr = y, mo = m, h = 1:5,
+                                   date = max(blk$Date) + 1:5, armax = fc, pred = fc + corr)
+  }
+  bind_rows(out)
+}
+```
+
+```{r}
+# Examine model fit for every test airport
+
+test_airports <- c("ABQ","ATL","BOS","DEN","DFW","DLH","DTW","EYW","IAD","LAN","LAX","SEA","SFO","SLC","TVC")
+
+train <- filter(wx, year(Date) <= 2013)
+test  <- filter(wx, year(Date) == 2014)
+
+W   <- weights(D, bw = 500)
+mod <- fit_pipeline(train, W)                 # slow: 45 ARMAX fits + 15 glmnet models
+p   <- predict_pipeline(mod, test, W)         # 15 airports x 3 targets x 12 months x 5 days = 2700 rows
+
+mean_preds <- p %>% filter(v == "Mean.TemperatureF") %>%
+  mutate(correction = pred - armax) %>%
+  select(Station, date, h, armax, correction, pred) %>% arrange(Station, date)
+nrow(mean_preds)                              # 900 = 15 x 12 x 5
+
+# add the actual temperatures to compare
+truth <- test %>% select(Station, date = Date, actual = Mean.TemperatureF)
+mean_preds <- left_join(mean_preds, truth, by = c("Station", "date"))
+```
+
+```{r}
+mean_preds %>% filter(Station == "LAX", month(date) == 1)    # Example: LAX January 
+```
+
+```{r}
+mean_preds %>% filter(Station == "DTW", month(date) == 8)    # Example: DTW August
+```
+
+```{r}
+mean_preds %>% filter(Station == "ATL", month(date)==11) # Example: ATL November
+```
+
+```{r}
+# Inspect Min prediction accuracy
+min_preds <- p %>% 
+  filter(v=="Min.TemperatureF") %>%
+    mutate(correction = pred - armax) %>%
+  select(Station, date, h, armax, correction, pred) %>% arrange(Station, date)
+truth <- test %>%
+  select(Station, date=Date, actual=Min.TemperatureF)
+min_preds <- left_join(min_preds, truth, by = c("Station", "date"))
+min_preds
+```
+
+```{r}
+abq_min_df <- min_preds %>%
+  filter(Station == "ABQ")
+```
+
+```{r}
+# Predicted vs Observed - ABQ
+plot(abq_min_df$actual)
+lines(abq_min_df$pred, col = "red")
+```
+
+```{r}
+show_model <- function(mod, st, tv, W, D) {
+  cat("\n##########", st, "-", tv, "##########\n")
+  cat("\n[1] Seasonal + ARMA(3,1)\n"); print(round(coef(mod$fits[[st]][[tv]]), 4))
+  cat("\n[2] Top neighbors\n"); w <- sort(W[st, ], decreasing = TRUE)[1:5]
+  print(data.frame(weight = round(w, 3), km = round(D[st, names(w)])))
+  cat("\n[3] Ridge/lasso coefficients by horizon (pooled across airports)\n")
+  cat("alpha chosen for h = 1..5:", sapply(1:5, function(hh) mod$fit2[[paste(tv, hh)]]$alpha), "\n")
+  tab <- bind_rows(lapply(1:5, function(hh) {
+    b <- as.matrix(coef(mod$fit2[[paste(tv, hh)]], s = "lambda.min"))
+    data.frame(term = rownames(b), coef = b[, 1], h = hh)
+  })) %>% filter(coef != 0, term != "(Intercept)") %>%
+    pivot_wider(id_cols = term, names_from = h, names_prefix = "h", values_from = coef) %>%
+    arrange(term)
+  print(tab, n = Inf)
+}
+
+show_model(mod, "LAX", "Mean.TemperatureF", W, D)
+show_model(mod, "BOS", "Mean.TemperatureF",  W, D)
+
+# Examine full models - ARMA+Seasonal Coefficients, nearest airports, and LASSO selections for LA and Boston Mean Temps
+```
+
+```{r}
+# Detroit Exploratory Plots
+
+library(ggplot2); library(knitr)
+st0 <- "DTW"; tv0 <- "Mean.TemperatureF"
+f0  <- mod$fits[[st0]][[tv0]]
+seasonal_mean <- function(fit, dates) {            # the seasonal curve alone (no ARMA part)
+  cf <- coef(fit); X <- season_basis(dates); as.numeric(cf["intercept"] + X %*% cf[colnames(X)])
+}
+F_new <- add_nbr(make_F(test), W)
+truth <- test %>% filter(Station == st0) %>% select(Station, Date, all_of(targets)) %>%
+  pivot_longer(all_of(targets), names_to = "v", values_to = "actual")
+```
+
+```{r}
+# Observed temperatures days 1-15 and predictions for 16-20
+## Black dots - ARMA+Seasonal only, Red dots - LASSO correction
+m0  <- 1
+blk <- test %>% filter(Station == st0, month(Date) == m0, mday(Date) <= 20) %>% arrange(Date)
+pm  <- p %>% filter(Station == st0, v == tv0, mo == m0)
+ggplot() +
+  geom_line(data = tibble(Date = blk$Date, s = seasonal_mean(f0, blk$Date)), aes(Date, s), linetype = "dashed") +
+  geom_line(data = blk, aes(Date, .data[[tv0]])) +
+  geom_point(data = pm, aes(date, armax), shape = 1, size = 3) +
+  geom_point(data = pm, aes(date, pred), color = "red", size = 2) +
+  geom_vline(xintercept = min(pm$date) - 0.5, linetype = "dotted") +
+  labs(x = NULL, y = "Mean temp (°F)", title = "DTW, January 2014")
+```
+
+```{r}
+# View of Detroit airport weights
+
+w  <- sort(W[st0, ], decreasing = TRUE)[1:8]
+nb <- tibble(neighbor = names(w), weight = round(w, 3), km = round(D[st0, names(w)]))
+kable(nb)
+
+ggplot(tibble(Station = colnames(W), weight = W[st0, ]) %>% left_join(coords, by = "Station"),
+       aes(lon, lat, size = weight)) + geom_point(alpha = .5, color = "steelblue") +
+  geom_text(data = ~ filter(.x, weight > 0.02), aes(label = Station), size = 3, vjust = -1) +
+  labs(title = "Airports that feed DTW's neighbor average (point size = weight)", x = NULL, y = NULL)
+```
+
+```{r}
+# Correlation between LASSO selected covariates and mean temperature
+xsd <- sapply(add_nbr(make_F(train), W)[mod$xcols], sd)
+imp <- bind_rows(lapply(1:5, function(hh) {
+  b <- as.matrix(coef(mod$fit2[[paste(tv0, hh)]], s = "lambda.min"))
+  tibble(term = rownames(b), h = hh, coef = b[, 1]) })) %>%
+  filter(term != "(Intercept)", coef != 0) %>% mutate(effect = coef * xsd[term])
+top <- imp %>% group_by(term) %>% summarise(m = max(abs(effect))) %>% slice_max(m, n = 15) %>% pull(term)
+ggplot(filter(imp, term %in% top), aes(factor(h), reorder(term, abs(effect)), fill = effect)) +
+  geom_tile() + scale_fill_gradient2(low = "blue", mid = "white", high = "red") +
+  labs(x = "Days ahead (h)", y = NULL, fill = "°F per 1 SD", title = "Covariates kept by LASSO (Mean temperature)")
+```
+
+```{r}
+# Examining model performance
+
+seasonal_mean <- function(fit, dates) {            # seasonal curve only, no ARMA part
+  cf <- coef(fit); X <- season_basis(dates); as.numeric(cf["intercept"] + X %*% cf[colnames(X)])
+}
+
+score_preds <- function(p, dat, mod) {             # attach actuals and a seasonal-only baseline
+  truth <- dat %>% select(Station, date = Date, all_of(targets)) %>%
+    pivot_longer(all_of(targets), names_to = "v", values_to = "actual")
+  p %>% group_by(Station, v) %>%
+    mutate(clim = seasonal_mean(mod$fits[[cur_group()$Station]][[cur_group()$v]], date)) %>%
+    ungroup() %>% left_join(truth, by = c("Station", "v", "date"))
+}
+
+rmse_tab <- function(sc, by = c("v", "h")) {
+  sc %>% group_by(across(all_of(by))) %>%
+    summarise(n = sum(!is.na(actual)),
+              rmse_seasonal = sqrt(mean((actual - clim)^2,  na.rm = TRUE)),
+              rmse_armax    = sqrt(mean((actual - armax)^2, na.rm = TRUE)),
+              rmse_full     = sqrt(mean((actual - pred)^2,  na.rm = TRUE)), .groups = "drop")
+}
+```
+
+```{r}
+train <- filter(wx, year(Date) <= 2013)
+valid <- filter(wx, year(Date) == 2014)
+stopifnot(max(train$Date) < as.Date("2014-01-01"))
+
+mod <- fit_pipeline(train, W)
+p   <- predict_pipeline(mod, valid, W)
+sc  <- score_preds(p, valid, mod)
+
+rmse_tab(sc)                    # min/mean/max x days 1-5 (h = 1..5)
+rmse_tab(sc, by = "v")          # one RMSE per target, all five days together
+rmse_tab(sc, by = c("v", "Station"))   # by airport
+```
+
+```{r}
+loyo_cv <- function(dat, W, years = sort(unique(year(dat$Date)))) { # Leave-one-year-out cross validation
+  res <- list()
+  for (y in years) {
+    cat("Holding out", y, "...\n")
+    tr <- filter(dat, year(Date) != y)
+    va <- filter(dat, year(Date) == y)
+    mod_y <- fit_pipeline(tr, W)
+    p_y   <- predict_pipeline(mod_y, va, W)
+    res[[as.character(y)]] <- score_preds(p_y, va, mod_y) %>% mutate(fold = y)
+  }
+  bind_rows(res)
+}
+
+cv_res <- loyo_cv(train, W)      # folds: 2005 - 2013
+
+rmse_tab(cv_res)                                       # pooled over all held-out years
+rmse_tab(cv_res, by = c("fold", "v")) %>% select(fold, v, rmse_armax, rmse_full)   # by fold
+```
+
+```{r}
+library(ggplot2)
+
+plot_rmse_by_month <- function(sc, pred_col = "pred", title = "") {
+  sc %>%
+    mutate(err = actual - .data[[pred_col]],
+           target = factor(sub(".TemperatureF", "", v), levels = c("Min", "Mean", "Max"))) %>%
+    group_by(Station, target, mo) %>%
+    summarise(rmse = sqrt(mean(err^2, na.rm = TRUE)), .groups = "drop") %>%
+    ggplot(aes(mo, rmse, color = target, group = target)) +
+    geom_line(linewidth = 0.8) + geom_point(size = 1.5) +
+    scale_x_continuous(breaks = 1:12, labels = month.abb) +
+    facet_wrap(~ Station, ncol = 3) +
+    labs(x = NULL, y = "RMSE (°F)", color = "Temperature", title = title) +
+    theme_minimal() + theme(axis.text.x = element_text(angle = 90, vjust = 0.5, size = 7))
+}
+
+# Full model, 2014 validation year
+plot_rmse_by_month(sc, "pred", "Full model: RMSE by month, 2014 (days 16-20)")
+
+# Seasonal + ARMA only
+plot_rmse_by_month(sc, "armax", "Seasonal + ARMA only: RMSE by month, 2014")
+
+# Cross-validation results (pooled over held-out years)
+plot_rmse_by_month(cv_res, "pred", "RMSE by Month and Airport")
+```
+
+
+
