@@ -1,0 +1,705 @@
+---
+title: "STAT600_Capstone_Model2"
+output: html_document
+date: "2026-11-28"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# =============================================================================
+# STATS 600 Capstone -- Seasonal (heteroscedastic) variance model
+# =============================================================================
+# Run this AFTER the main capstone script (STAT600_Capstone_Model1.Rmd), in the
+# same R session. It reuses objects from that script and creates new ones whose
+# names end in _sv, so nothing in the main script is overwritten.
+#
+# From a high-level: each day's temperature as "normal for the date" + 
+# "how unusual today is," 
+# scaled by "how much this time of year usually swings"
+#
+# Model, for each airport x target:
+#   y_t = mu(t) + sigma(day_t) * z_t
+#
+#   mu(t)      : seasonal mean -- This is the same Fourier regression as
+#                the main model (trend + 6 harmonics). 
+#                It gives the normal temperature for each day.
+#   sigma(day_t) : seasonal spread curve -- This is new. 
+#                  We take how far each day landed from normal 
+#                  (the absolute residual) and fit a second curve to it 
+#                  with K = 2. In winter it's large (big swings are normal); 
+#                  in summer it's small. 
+#                  This gets the 3× winter-to-summer variance ratio at the end 
+#                  of the script for model 1
+#   z_t        : standardized anomaly, modeled as ARMA(3,1) with constant variance
+#                ARMA(3,1) is the same as before, but now it runs on data that 
+#                meets its constant-variance assumption.
+#
+# In summary:
+#     mu(t) = "normal for the date"	
+#     z_t = "how unusual today is"
+#     sigma(date) = "how much this time of year usually swings"
+#     z_t * sigma(date) = "how unusual today is, 
+#                          scaled by how much this time of year swings"
+#
+# Forecast: standardize days 1-15, filter the ARMA on them, forecast z for days
+# 16-20, then back-transform: y_hat = mu + sigma * z_hat, se = sigma * se(z_hat).
+# At a higher-level, to forecast days 16–20, the script standardizes days 1–15, 
+# lets the ARMA forecast z ahead, and converts back: forecast = mu + sigma × z_hat, 
+# with uncertainty sigma × SE(z_hat). Because sigma is large in winter and 
+# small in summer, prediction intervals automatically widen in winter 
+# and narrow in summer.
+# The LASSO correction layer (own + neighbor covariates) is kept as before.
+# =============================================================================
+
+```{r}
+library(dplyr); library(tidyr); library(lubridate); library(forecast)
+library(glmnet); library(ggplot2)
+```
+
+## Check that the main script has been run
+
+```{r}
+needed_sv <- c("wx", "train", "valid", "W", "test_airports", "targets", "arma_order",
+               "season_basis", "full_series", "make_F", "add_nbr", "rmse_tab",
+               "mod", "sc", "binary", "quant_vars", "nbr_vars")
+missing_sv <- needed_sv[!vapply(needed_sv, exists, logical(1))]
+if (length(missing_sv) > 0) {
+  stop("Run the main capstone script first. Missing objects: ",
+       paste(missing_sv, collapse = ", "))
+}
+```
+
+
+## Settings
+
+```{r}
+K_mean_sv      <- 4       # Fourier pairs for the seasonal mean (same as main model)
+K_var_sv       <- 2       # Fourier pairs for the seasonal SD curve (smooth: 1-2 is plenty)
+level_sv       <- 95      # prediction interval level (%)
+lasso_scale_sv <- FALSE   # TRUE = fit LASSO to standardized errors (err / sigma), then rescale
+RUN_LOYO_sv    <- TRUE   # TRUE = also run leave-one-year-out CV (slow: 9 full refits)
+
+zq_sv <- qnorm(0.5 + level_sv / 200)
+```
+
+
+## Helper functions
+
+# Fourier basis for the variance curve (no trend)
+```{r}
+var_basis_sv <- function(dates, Kv) {
+  doy <- yday(dates)
+  V <- do.call(cbind, lapply(1:Kv, function(k)
+    cbind(sin(2 * pi * k * doy / 365.25), cos(2 * pi * k * doy / 365.25))))
+  colnames(V) <- paste0(rep(c("vs", "vc"), Kv), rep(1:Kv, each = 2))
+  V
+}
+```
+
+# Recover K from a fitted main-model Arima (counts the s1, s2, ... coefficients)
+```{r}
+K_of_sv <- function(fit) sum(grepl("^s\\d+$", names(coef(fit))))
+```
+
+
+# Fit mean curve, SD curve, and ARMA on standardized anomalies for one series
+```{r}
+fit_sv_one <- function(dates, y, K_mean = K_mean_sv, K_var = K_var_sv) {
+  X      <- season_basis(dates, K_mean)
+  m_fit  <- lm(y ~ X, na.action = na.exclude)
+  b_mean <- coef(m_fit)
+  r      <- as.numeric(resid(m_fit))                      # NA where y is missing
+
+  V      <- var_basis_sv(dates, K_var)
+  v_fit  <- lm(abs(r) ~ V, na.action = na.exclude)        # smooth seasonal curve for |resid|
+  b_var  <- coef(v_fit)
+  a_hat  <- pmax(as.numeric(cbind(1, V) %*% b_var), 0.1)  # guard against tiny/negative values
+  c_scale <- sqrt(mean((r / a_hat)^2, na.rm = TRUE))      # rescale so Var(z) = 1
+
+  z    <- r / (a_hat * c_scale)
+  arma <- Arima(z, order = arma_order, include.mean = FALSE)
+
+  list(b_mean = b_mean, b_var = b_var, c_scale = c_scale,
+       K_mean = K_mean, K_var = K_var, arma = arma)
+}
+
+mu_sv <- function(obj, dates) {
+  as.numeric(cbind(1, season_basis(dates, obj$K_mean)) %*% obj$b_mean)
+}
+
+sigma_sv <- function(obj, dates) {
+  pmax(as.numeric(cbind(1, var_basis_sv(dates, obj$K_var)) %*% obj$b_var), 0.1) * obj$c_scale
+}
+```
+
+
+# Forecast days 16-20 from days 1-15 with the seasonal-variance model
+```{r}
+fc_sv <- function(obj, dates15, y15, h = 5, level = level_sv) {
+  z15    <- (y15 - mu_sv(obj, dates15)) / sigma_sv(obj, dates15)
+  refit  <- Arima(z15, model = obj$arma)                  # filter only, no re-estimation
+  f      <- forecast(refit, h = h, level = level)
+  d      <- max(dates15) + 1:h
+  z_mean <- as.numeric(f$mean)
+  z_se   <- (as.numeric(f$upper) - z_mean) / qnorm(0.5 + level / 200)
+  s      <- sigma_sv(obj, d)
+  tibble(h = 1:h, date = d, fc = mu_sv(obj, d) + s * z_mean, se = s * z_se, sig = s)
+}
+```
+
+
+# Original model's forecast standard errors (for the interval comparison)
+```{r}
+orig_fc_int_sv <- function(fit, dates15, y15, h = 5, level = level_sv) {
+  k     <- K_of_sv(fit)
+  refit <- Arima(y15, model = fit, xreg = season_basis(dates15, k))
+  d     <- max(dates15) + 1:h        # compute BEFORE tibble(): inside tibble(), `h` would
+                                     # refer to the new h column (1:5), not the argument
+  f     <- forecast(refit, h = h, xreg = season_basis(d, k), level = level)
+  tibble(h = 1:h, date = d,
+         armax_chk = as.numeric(f$mean),
+         se_orig   = (as.numeric(f$upper) - as.numeric(f$mean)) / qnorm(0.5 + level / 200))
+}
+
+season_of_sv <- function(m) {
+  factor(case_when(m %in% c(12, 1, 2) ~ "Winter", m %in% 3:5 ~ "Spring",
+                   m %in% 6:8 ~ "Summer", TRUE ~ "Fall"),
+         levels = c("Winter", "Spring", "Summer", "Fall"))
+}
+```
+
+
+
+# Pipeline (mirrors fit_pipeline / predict_pipeline in the main script) 
+
+```{r}
+make_rows_sv <- function(dat, objs) {
+  rows <- list()
+  for (st in test_airports) {
+    dst <- dat %>% filter(Station == st) %>%
+      mutate(yr = year(Date), mo = month(Date), dom = mday(Date))
+    for (tv in targets) for (y in unique(dst$yr)) for (m in 1:12) {
+      b15 <- filter(dst, yr == y, mo == m, dom <= 15) %>% arrange(Date)
+      act <- filter(dst, yr == y, mo == m, dom >= 16, dom <= 20) %>% arrange(Date)
+      if (nrow(b15) != 15 || nrow(act) != 5) next
+      f <- fc_sv(objs[[st]][[tv]], b15$Date, b15[[tv]])
+      rows[[length(rows) + 1]] <- tibble(Station = st, v = tv, yr = y, mo = m, h = 1:5,
+                                         fc = f$fc, sig = f$sig, actual = act[[tv]])
+    }
+  }
+  bind_rows(rows)
+}
+```
+
+```{r}
+fit_pipeline_sv <- function(train, W, K_mean = K_mean_sv, K_var = K_var_sv,
+                            lasso_scale = lasso_scale_sv) {
+  objs <- list()
+  for (st in test_airports) {
+    objs[[st]] <- list()
+    for (tv in targets) {
+      g <- full_series(filter(train, Station == st), tv)
+      objs[[st]][[tv]] <- fit_sv_one(g$Date, g[[tv]], K_mean, K_var)
+    }
+  }
+  F_tr  <- add_nbr(make_F(train), W)
+  xcols <- setdiff(names(F_tr), c("Station", "yr", "mo"))
+  rows  <- make_rows_sv(train, objs) %>%
+    left_join(F_tr, by = c("Station", "yr", "mo")) %>%
+    mutate(err = actual - fc,
+           y_las = if (lasso_scale) err / sig else err)
+
+  fit2 <- list()
+  for (tv in targets) for (hh in 1:5) {
+    dd <- rows %>% filter(v == !!tv, h == !!hh) %>% na.omit()
+    X  <- as.matrix(dd[, xcols]); foldid <- as.integer(factor(dd$yr))  # leave-one-year-out CV
+    fit2[[paste(tv, hh)]] <- cv.glmnet(X, dd$y_las, alpha = 1, foldid = foldid)
+  }
+  list(objs = objs, fit2 = fit2, xcols = xcols, lasso_scale = lasso_scale)
+}
+```
+
+```{r}
+predict_pipeline_sv <- function(mod_sv, newdata, W_new) {
+  F_new <- add_nbr(make_F(newdata), W_new)
+  nd    <- newdata %>% mutate(yr = year(Date), mo = month(Date), dom = mday(Date))
+  out   <- list()
+  for (st in test_airports) for (tv in targets) for (y in unique(nd$yr)) for (m in 1:12) {
+    blk <- nd %>% filter(Station == st, yr == y, mo == m, dom <= 15) %>% arrange(Date)
+    fr  <- F_new %>% filter(Station == st, yr == y, mo == m)
+    if (nrow(blk) != 15 || nrow(fr) != 1) next
+    f    <- fc_sv(mod_sv$objs[[st]][[tv]], blk$Date, blk[[tv]])
+    x    <- as.matrix(fr[, mod_sv$xcols])
+    corr <- sapply(1:5, function(hh)
+      as.numeric(predict(mod_sv$fit2[[paste(tv, hh)]], newx = x, s = "lambda.min")))
+    if (mod_sv$lasso_scale) corr <- corr * f$sig
+    out[[length(out) + 1]] <- tibble(Station = st, v = tv, yr = y, mo = m, h = 1:5,
+                                     date = f$date, armax_sv = f$fc, se_sv = f$se,
+                                     pred_sv = f$fc + corr)
+  }
+  bind_rows(out)
+}
+```
+
+
+# Forecast SEs from the ORIGINAL model (uses `mod` from the main script)
+```{r}
+orig_intervals_sv <- function(mod_orig, newdata) {
+  nd  <- newdata %>% mutate(yr = year(Date), mo = month(Date), dom = mday(Date))
+  out <- list()
+  for (st in test_airports) for (tv in targets) for (y in unique(nd$yr)) for (m in 1:12) {
+    blk <- nd %>% filter(Station == st, yr == y, mo == m, dom <= 15) %>% arrange(Date)
+    if (nrow(blk) != 15) next
+    out[[length(out) + 1]] <- orig_fc_int_sv(mod_orig$fits[[st]][[tv]], blk$Date, blk[[tv]]) %>%
+      mutate(Station = st, v = tv)
+  }
+  bind_rows(out)
+}
+```
+
+
+## Fit on 2005-2013, predict 2014 
+
+```{r}
+cat("Fitting seasonal-variance pipeline (slow: 45 ARMA fits + 15 LASSO models)...\n")
+set.seed(600)
+mod_sv     <- fit_pipeline_sv(train, W)
+p_sv       <- predict_pipeline_sv(mod_sv, valid, W)
+se_orig_sv <- orig_intervals_sv(mod, valid)
+
+cmp_sv <- sc %>%
+  select(Station, v, yr, mo, h, date, actual, clim, armax, pred) %>%
+  left_join(select(p_sv, Station, v, h, date, armax_sv, se_sv, pred_sv),
+            by = c("Station", "v", "h", "date")) %>%
+  left_join(select(se_orig_sv, Station, v, h, date, armax_chk, se_orig),
+            by = c("Station", "v", "h", "date")) %>%
+  mutate(season = season_of_sv(mo),
+         target = factor(sub(".TemperatureF", "", v), levels = c("Min", "Mean", "Max")))
+```
+
+# Sanity check: recomputed original forecasts should match those in `sc` (~0)
+```{r}
+
+cat("Max |armax - recomputed armax|:",
+    round(max(abs(cmp_sv$armax - cmp_sv$armax_chk), na.rm = TRUE), 6), "\n")
+```
+
+
+## Point accuracy: RMSE, original vs seasonal-variance
+
+```{r}
+rmse_cmp_sv <- function(df, by) {
+  df %>% group_by(across(all_of(by))) %>%
+    summarise(n             = sum(!is.na(actual)),
+              rmse_armax    = sqrt(mean((actual - armax)^2,    na.rm = TRUE)),
+              rmse_armax_sv = sqrt(mean((actual - armax_sv)^2, na.rm = TRUE)),
+              rmse_full     = sqrt(mean((actual - pred)^2,     na.rm = TRUE)),
+              rmse_full_sv  = sqrt(mean((actual - pred_sv)^2,  na.rm = TRUE)),
+              .groups = "drop") %>%
+    mutate(diff_full = rmse_full_sv - rmse_full)     # negative = Option A is better
+}
+
+rmse_cmp_sv(cmp_sv, "target")                # overall, per target
+rmse_cmp_sv(cmp_sv, c("target", "h"))        # by forecast day (h = 1..5 -> days 16..20)
+rmse_cmp_sv(cmp_sv, c("target", "season"))   # by season
+```
+
+Negatives in diff_full col means this new model did better
+
+## Interval calibration: coverage and width by season 
+# Intervals are for the Seasonal + ARMA layer (centered on armax / armax_sv).
+# A well-calibrated model has ~95% coverage in EVERY season.
+
+```{r}
+cov_sv <- cmp_sv %>%
+  filter(!is.na(actual), !is.na(se_orig), !is.na(se_sv)) %>%
+  mutate(in_orig = abs(actual - armax)    <= zq_sv * se_orig,
+         in_sv   = abs(actual - armax_sv) <= zq_sv * se_sv)
+```
+
+```{r}
+cov_sv %>%
+  group_by(target, season) %>%
+  summarise(coverage_orig = mean(in_orig), coverage_sv = mean(in_sv),
+            width_orig = mean(2 * zq_sv * se_orig), width_sv = mean(2 * zq_sv * se_sv),
+            .groups = "drop") %>%
+  print(n = Inf)
+```
+
+```{r}
+cov_sv %>%
+  group_by(target, mo) %>%
+  summarise(`Original (constant variance)` = mean(in_orig),
+            `Option A (seasonal variance)` = mean(in_sv), .groups = "drop") %>%
+  pivot_longer(-c(target, mo), names_to = "model", values_to = "coverage") %>%
+  ggplot(aes(mo, coverage, color = model)) +
+  geom_hline(yintercept = level_sv / 100, linetype = "dashed") +
+  geom_line(linewidth = 0.8) + geom_point(size = 1.6) +
+  facet_wrap(~ target) +
+  scale_x_continuous(breaks = 1:12, labels = month.abb) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = NULL, y = "Interval coverage", color = NULL,
+       title = paste0(level_sv, "% Prediction Interval Coverage by Month (2014, days 16-20)"),
+       subtitle = "Dashed line = nominal coverage") +
+  theme_minimal() +
+  theme(legend.position = "bottom", axis.text.x = element_text(angle = 90, vjust = 0.5))
+```
+this plot is only for one year, so we are not going to put too much weight on it. Check it out in CV section
+
+## Residual diagnostics: Ljung-Box on residuals and squared residuals
+# Squared-residual test (McLeod-Li style) checks for leftover variance structure.
+
+```{r}
+lb_sv <- bind_rows(lapply(test_airports, function(st) bind_rows(lapply(targets, function(tv) {
+  r_o <- resid(mod$fits[[st]][[tv]])
+  r_s <- resid(mod_sv$objs[[st]][[tv]]$arma)
+  tibble(Station = st, v = tv,
+         lb_orig    = Box.test(r_o,   lag = 20, type = "Ljung-Box", fitdf = 4)$p.value,
+         lb_sv      = Box.test(r_s,   lag = 20, type = "Ljung-Box", fitdf = 4)$p.value,
+         lb_sq_orig = Box.test(r_o^2, lag = 20, type = "Ljung-Box")$p.value,
+         lb_sq_sv   = Box.test(r_s^2, lag = 20, type = "Ljung-Box")$p.value)
+}))))
+
+lb_sv %>% print(n = Inf)
+```
+
+# Number of the 45 fits failing at 0.05 (fewer is better)
+```{r}
+lb_sv %>% summarise(across(starts_with("lb_"), ~ sum(.x < 0.05)))
+```
+Slightly fewer failures with this new model
+
+## Fitted seasonal SD curves (Mean temperature)
+
+```{r}
+d_year_sv <- seq(as.Date("2010-01-01"), as.Date("2010-12-31"), by = "day")
+sig_curve_sv <- bind_rows(lapply(test_airports, function(st)
+  tibble(Station = st, Date = d_year_sv,
+         sigma = sigma_sv(mod_sv$objs[[st]][["Mean.TemperatureF"]], d_year_sv))))
+```
+
+```{r}
+ggplot(sig_curve_sv, aes(Date, sigma, color = Station)) +
+  geom_line(linewidth = 0.8) +
+  ggrepel::geom_text_repel(data = filter(sig_curve_sv, Date == max(Date)), aes(label = Station),
+                           nudge_x = 10, direction = "y", size = 2.8, show.legend = FALSE) +
+  scale_x_date(date_labels = "%b", date_breaks = "1 month",
+               expand = expansion(mult = c(0.02, 0.08))) +
+  labs(x = NULL, y = "sigma (°F)", color = "Airport",
+       title = "Fitted Seasonal SD of Mean-Temperature Anomalies, by Airport") +
+  theme_minimal()
+```
+
+## Leave-one-year-out CV (set RUN_LOYO_sv <- TRUE above)
+
+```{r}
+if (RUN_LOYO_sv) {
+  if (!exists("cv_res")) stop("cv_res not found -- run loyo_cv() in the main script first.")
+  cv_sv <- bind_rows(lapply(sort(unique(year(train$Date))), function(y) {
+    cat("Option A: holding out", y, "...\n")
+    set.seed(600)
+    m_y <- fit_pipeline_sv(filter(train, year(Date) != y), W)
+    predict_pipeline_sv(m_y, filter(train, year(Date) == y), W) %>% mutate(fold = y)
+  }))
+
+  cv_cmp_sv <- cv_res %>%
+    select(fold, Station, v, yr, mo, h, date, actual, armax, pred) %>%
+    left_join(select(cv_sv, fold, Station, v, h, date, armax_sv, se_sv, pred_sv),
+              by = c("fold", "Station", "v", "h", "date")) %>%
+    mutate(season = season_of_sv(mo),
+           target = factor(sub(".TemperatureF", "", v), levels = c("Min", "Mean", "Max")))
+
+  print(rmse_cmp_sv(cv_cmp_sv, "target"))              # pooled over held-out years
+  print(rmse_cmp_sv(cv_cmp_sv, c("fold", "target")), n = Inf)
+}
+```
+
+## Optional: interval coverage across LOYO folds, original vs Option A 
+# Needs cv_cmp_sv from section 9. If you already ran section 9, you can run just
+# this section -- it does NOT refit Option A. It refits only the original
+# Seasonal + ARMA layer in each fold (no LASSO needed for the intervals), since
+# cv_res does not store the original model's standard errors.
+
+```{r}
+
+RUN_LOYO_COVERAGE_sv <- TRUE   # set FALSE to skip
+
+if (RUN_LOYO_COVERAGE_sv) {
+  if (!exists("cv_cmp_sv")) stop("cv_cmp_sv not found -- run section 9 (RUN_LOYO_sv <- TRUE) first.")
+
+  se_orig_cv_sv <- bind_rows(lapply(sort(unique(year(train$Date))), function(y) {
+    cat("Original model intervals: holding out", y, "...\n")
+    tr <- filter(train, year(Date) != y)
+    fits_y <- list()
+    for (st in test_airports) {
+      fits_y[[st]] <- list()
+      for (tv in targets) {
+        g <- full_series(filter(tr, Station == st), tv)
+        fits_y[[st]][[tv]] <- Arima(g[[tv]], order = arma_order,
+                                    xreg = season_basis(g$Date, K_mean_sv))
+      }
+    }
+    orig_intervals_sv(list(fits = fits_y), filter(train, year(Date) == y)) %>% mutate(fold = y)
+  }))
+
+  cv_cov_sv <- cv_cmp_sv %>%
+    left_join(select(se_orig_cv_sv, fold, Station, v, h, date, armax_chk, se_orig),
+              by = c("fold", "Station", "v", "h", "date")) %>%
+    filter(!is.na(actual), !is.na(se_orig), !is.na(se_sv)) %>%
+    mutate(in_orig = abs(actual - armax)    <= zq_sv * se_orig,
+           in_sv   = abs(actual - armax_sv) <= zq_sv * se_sv)
+
+  # Sanity check: refit original forecasts should match cv_res (~0)
+  cat("Max |armax - recomputed armax| across folds:",
+      round(max(abs(cv_cov_sv$armax - cv_cov_sv$armax_chk), na.rm = TRUE), 6), "\n")
+
+  # Coverage and width by season, pooled over all held-out years
+  cv_cov_sv %>%
+    group_by(target, season) %>%
+    summarise(n = n(),
+              coverage_orig = mean(in_orig), coverage_sv = mean(in_sv),
+              width_orig = mean(2 * zq_sv * se_orig), width_sv = mean(2 * zq_sv * se_sv),
+              .groups = "drop") %>%
+    print(n = Inf)
+
+  # Coverage by month, pooled over all held-out years
+  print(
+    cv_cov_sv %>%
+      group_by(target, mo) %>%
+      summarise(`Original (constant variance)` = mean(in_orig),
+                `Option A (seasonal variance)` = mean(in_sv), .groups = "drop") %>%
+      pivot_longer(-c(target, mo), names_to = "model", values_to = "coverage") %>%
+      ggplot(aes(mo, coverage, color = model)) +
+      geom_hline(yintercept = level_sv / 100, linetype = "dashed") +
+      geom_line(linewidth = 0.8) + geom_point(size = 1.6) +
+      facet_wrap(~ target) +
+      scale_x_continuous(breaks = 1:12, labels = month.abb) +
+      scale_y_continuous(labels = scales::percent) +
+      labs(x = NULL, y = "Interval coverage", color = NULL,
+           title = paste0(level_sv, "% Prediction Interval Coverage by Month (LOYO CV, 2005-2013)"),
+           subtitle = "Pooled over held-out years, days 16-20; dashed line = nominal coverage") +
+      theme_minimal() +
+      theme(legend.position = "bottom", axis.text.x = element_text(angle = 90, vjust = 0.5))
+  )
+}
+```
+
+## Investigation
+
+Visualizing the decomposition: temp = mu(date) + sigma(date) * z 
+Uses the fitted Option A model (mod_sv) on the training data.
+Change the airport / target / year below to look at others.
+
+```{r}
+st0_sv   <- "DTW"
+tv0_sv   <- "Mean.TemperatureF"
+year0_sv <- 2012                 # any training year (2005-2013)
+
+obj0_sv <- mod_sv$objs[[st0_sv]][[tv0_sv]]
+lab0_sv <- sub(".TemperatureF", "", tv0_sv)
+```
+
+```{r}
+decomp_sv <- train %>%
+  filter(Station == st0_sv) %>%
+  select(Date, temp = all_of(tv0_sv)) %>%
+  mutate(mu    = mu_sv(obj0_sv, Date),
+         sigma = sigma_sv(obj0_sv, Date),
+         dep   = temp - mu,              # departure from normal (°F) = sigma * z
+         z     = dep / sigma,            # standardized anomaly (unitless)
+         mo    = month(Date))
+
+decomp_yr_sv <- filter(decomp_sv, year(Date) == year0_sv)
+```
+
+
+# The full picture: observed temps, normal curve mu, and mu +/- 1 and 2 sigma
+```{r}
+ggplot(decomp_yr_sv, aes(Date)) +
+  geom_ribbon(aes(ymin = mu - 2 * sigma, ymax = mu + 2 * sigma), fill = "steelblue", alpha = 0.12) +
+  geom_ribbon(aes(ymin = mu - sigma,     ymax = mu + sigma),     fill = "steelblue", alpha = 0.22) +
+  geom_point(aes(y = temp), size = 0.9, color = "grey35") +
+  geom_line(aes(y = mu), color = "firebrick", linewidth = 1) +
+  scale_x_date(date_labels = "%b", date_breaks = "1 month") +
+  labs(x = NULL, y = "Temperature (°F)",
+       title = paste0(st0_sv, " ", year0_sv, ": temp = mu(date) + sigma(date) x z"),
+       subtitle = "Red line = mu (normal for the date); dark band = mu +/- 1 sigma; light band = mu +/- 2 sigma") +
+  theme_minimal()
+```
+
+Bands are wider in winter! 
+
+# sigma(date): how much this time of year usually swings
+```{r}
+ggplot(decomp_yr_sv, aes(Date, sigma)) +
+  geom_line(color = "steelblue", linewidth = 1) +
+  scale_x_date(date_labels = "%b", date_breaks = "1 month") +
+  labs(x = NULL, y = "sigma (°F)",
+       title = paste0(st0_sv, ": sigma(date), the typical size of a daily departure"),
+       subtitle = "Large in winter (big swings are normal), small in summer") +
+  theme_minimal()
+```
+
+# Departures in °F vs. standardized anomalies z, same year
+```{r}
+decomp_yr_sv %>%
+  select(Date, `Departure from normal (°F) = sigma x z` = dep,
+         `Standardized anomaly z (unitless)` = z) %>%
+  pivot_longer(-Date, names_to = "series", values_to = "value") %>%
+  ggplot(aes(Date, value)) +
+  geom_hline(yintercept = 0, color = "grey50") +
+  geom_line(color = "grey30", linewidth = 0.4) +
+  facet_wrap(~ series, ncol = 1, scales = "free_y") +
+  scale_x_date(date_labels = "%b", date_breaks = "1 month") +
+  labs(x = NULL, y = NULL,
+       title = paste0(st0_sv, " ", year0_sv, ": raw departures vs. standardized anomalies"),
+       subtitle = "Raw departures swing more in winter; z swings about the same all year") +
+  theme_minimal()
+```
+
+# Did standardizing work? SD by month across ALL training years
+#      Departures (°F) should vary by season; z should be flat near 1.
+```{r}
+decomp_sv %>%
+  group_by(mo) %>%
+  summarise(`Departure from normal (°F)` = sd(dep, na.rm = TRUE),
+            `Standardized anomaly z`     = sd(z,   na.rm = TRUE), .groups = "drop") %>%
+  pivot_longer(-mo, names_to = "series", values_to = "sd") %>%
+  ggplot(aes(mo, sd)) +
+  geom_hline(data = tibble(series = "Standardized anomaly z", yint = 1),
+             aes(yintercept = yint), linetype = "dashed") +
+  geom_line(linewidth = 0.8, color = "steelblue") + geom_point(size = 1.8, color = "steelblue") +
+  facet_wrap(~ series, scales = "free_y") +
+  scale_x_continuous(breaks = 1:12, labels = month.abb) +
+  labs(x = NULL, y = "Standard deviation",
+       title = paste0(st0_sv, " ", lab0_sv, " temperature: SD by month, before and after standardizing"),
+       subtitle = "Training years 2005-2013; dashed line = target SD of 1 for z") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5))
+```
+
+
+# Same check for all 15 airports: SD of z by month (should hover near 1 everywhere)
+```{r}
+bind_rows(lapply(test_airports, function(st) {
+  o <- mod_sv$objs[[st]][[tv0_sv]]
+  train %>% filter(Station == st) %>%
+    transmute(Station = st, mo = month(Date),
+              z = (.data[[tv0_sv]] - mu_sv(o, Date)) / sigma_sv(o, Date))
+})) %>%
+  group_by(Station, mo) %>%
+  summarise(sd_z = sd(z, na.rm = TRUE), .groups = "drop") %>%
+  ggplot(aes(mo, sd_z, color = Station)) +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  geom_line(linewidth = 0.6) +
+  scale_x_continuous(breaks = 1:12, labels = month.abb) +
+  labs(x = NULL, y = "SD of z", color = "Airport",
+       title = paste0("SD of standardized anomalies by month, all airports (", lab0_sv, " temperature)"),
+       subtitle = "Flat near 1 = the seasonal sigma curve captured the changing variance") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5))
+
+```
+
+After dividing by a seasonal SD curve (2 Fourier harmonics), the monthly SD of the standardized anomalies is close to 1 (mostly 0.9–1.1) at all airports, compared with a winter-to-summer SD ratio of about 1.7 before standardizing. The remaining variation is consistent with sampling noise, given the strong autocorrelation in daily anomalies.
+
+## Some summary plots
+
+```{r}
+# RMSE by year and forecast day (h = 1..5 -> days 16..20) -- 3 original models + Option A
+
+# Combine LOYO folds (2005-2013) and 2014 validation, with Option A forecasts attached
+all4_sv <- bind_rows(
+  cv_res %>%
+    select(fold, Station, v, h, date, actual, clim, armax, pred) %>%
+    left_join(select(cv_sv, fold, Station, v, h, date, pred_sv),
+              by = c("fold", "Station", "v", "h", "date")),
+  cmp_sv %>%
+    select(Station, v, h, date, actual, clim, armax, pred, pred_sv) %>%
+    mutate(fold = 2014)
+)
+
+rmse_year_h_sv <- all4_sv %>%
+  group_by(fold, v, h) %>%
+  summarise(`Seasonal only`   = sqrt(mean((actual - clim)^2,    na.rm = TRUE)),
+            `Seasonal + ARMA` = sqrt(mean((actual - armax)^2,   na.rm = TRUE)),
+            `Full model`      = sqrt(mean((actual - pred)^2,    na.rm = TRUE)),
+            `Option A (full)` = sqrt(mean((actual - pred_sv)^2, na.rm = TRUE)),
+            .groups = "drop") %>%
+  pivot_longer(-c(fold, v, h), names_to = "model", values_to = "rmse") %>%
+  mutate(
+    target = factor(sub(".TemperatureF", "", v), levels = c("Min", "Mean", "Max")),
+    model  = factor(model, levels = c("Seasonal only", "Seasonal + ARMA",
+                                      "Full model", "New option")),
+    day    = factor(paste("Day", 15 + h), levels = paste("Day", 16:20)),
+    split  = ifelse(fold == 2014, "2014 validation", "LOYO CV")
+  )
+
+ggplot(rmse_year_h_sv, aes(fold, rmse, color = model, linetype = model)) +
+  geom_line(aes(group = interaction(model, split)), linewidth = 0.7) +   # don't connect 2013 -> 2014
+  geom_point(aes(shape = split), size = 1.6) +
+  geom_vline(xintercept = 2013.5, linetype = "dotted") +
+  scale_linetype_manual(values = c("solid", "solid", "solid", "dashed")) +
+  scale_x_continuous(breaks = seq(2005, 2014, 3)) +
+  facet_grid(target ~ day, scales = "free_y") +
+  labs(x = "Year", y = "RMSE (°F)", color = "Model", linetype = "Model", shape = NULL,
+       title = "Forecast RMSE by Year and Forecast Day (pooled across airports)") +
+  theme_minimal() +
+  theme(legend.position = "bottom",
+        axis.text.x = element_text(angle = 90, vjust = 0.5, size = 7))
+```
+
+This new option and the and original full-model lines nearly overlap. This is to be expected.
+This new option rescales the forecasts and then scales them back, so its gains are in the prediction intervals, not the point forecasts.
+
+```{r}
+# RMSE by year and forecast day, 3 original models + Option A -- winter vs. summer
+
+season_sets_sv <- list(
+  "Winter (Dec-Feb)" = c(12, 1, 2),
+  "Summer (Jun-Aug)" = c(6, 7, 8)
+)
+
+rmse_year_h_season_sv <- bind_rows(lapply(names(season_sets_sv), function(s) {
+  all4_sv %>%
+    filter(month(date) %in% season_sets_sv[[s]]) %>%
+    group_by(fold, v, h) %>%
+    summarise(`Seasonal only`   = sqrt(mean((actual - clim)^2,    na.rm = TRUE)),
+              `Seasonal + ARMA` = sqrt(mean((actual - armax)^2,   na.rm = TRUE)),
+              `Full model`      = sqrt(mean((actual - pred)^2,    na.rm = TRUE)),
+              `Option A (full)` = sqrt(mean((actual - pred_sv)^2, na.rm = TRUE)),
+              .groups = "drop") %>%
+    mutate(season = s)
+})) %>%
+  pivot_longer(-c(fold, v, h, season), names_to = "model", values_to = "rmse") %>%
+  mutate(
+    target = factor(sub(".TemperatureF", "", v), levels = c("Min", "Mean", "Max")),
+    model  = factor(model, levels = c("Seasonal only", "Seasonal + ARMA",
+                                      "Full model", "New Option")),
+    day    = factor(paste("Day", 15 + h), levels = paste("Day", 16:20)),
+    split  = ifelse(fold == 2014, "2014 validation", "LOYO CV")
+  )
+
+plot_rmse_season_sv <- function(s) {
+  ggplot(filter(rmse_year_h_season_sv, season == s),
+         aes(fold, rmse, color = model, linetype = model)) +
+    geom_line(aes(group = interaction(model, split)), linewidth = 0.7) +   # don't connect 2013 -> 2014
+    geom_point(aes(shape = split), size = 1.6) +
+    geom_vline(xintercept = 2013.5, linetype = "dotted") +
+    scale_linetype_manual(values = c("solid", "solid", "solid", "dashed")) +
+    scale_x_continuous(breaks = seq(2005, 2014, 3)) +
+    facet_grid(target ~ day, scales = "free_y") +
+    labs(x = "Year", y = "RMSE (°F)", color = "Model", linetype = "Model", shape = NULL,
+         title = paste0("Forecast RMSE by Year and Forecast Day -- ", s),
+         subtitle = "Pooled across airports") +
+    theme_minimal() +
+    theme(legend.position = "bottom",
+          axis.text.x = element_text(angle = 90, vjust = 0.5, size = 7))
+}
+
+plot_rmse_season_sv("Winter (Dec-Feb)")
+plot_rmse_season_sv("Summer (Jun-Aug)")
+```
+

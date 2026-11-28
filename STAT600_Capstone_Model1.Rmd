@@ -1772,3 +1772,37 @@ ggplot(var_summ_max, aes(mo, med, color = Station, fill = Station)) +
   theme(legend.position = "right")
 ```
 
+# quick look
+
+Our results point to mostly a variance problem, with a small difference in persistence in the winter
+
+```{r}
+# Does the season change only the variance, or also the persistence of anomalies?
+
+season_of <- function(m) factor(case_when(m %in% c(12, 1, 2) ~ "Winter", m %in% 3:5 ~ "Spring",
+                                          m %in% 6:8 ~ "Summer", TRUE ~ "Fall"),
+                                levels = c("Winter", "Spring", "Summer", "Fall"))
+
+season_diag <- bind_rows(lapply(test_airports, function(st) {
+  g <- full_series(filter(d_train, Station == st), "Mean.TemperatureF")
+  r <- resid(lm(g$Mean.TemperatureF ~ season_basis(g$Date, 6), na.action = na.exclude))
+  tibble(Station = st, Date = g$Date, r = r, r_lag1 = dplyr::lag(r, 1), r_lag3 = dplyr::lag(r, 3))
+})) %>%
+  mutate(season = season_of(month(Date))) %>%
+  group_by(Station, season) %>%
+  summarise(sd_resid = sd(r, na.rm = TRUE),
+            acf1 = cor(r, r_lag1, use = "complete.obs"),
+            acf3 = cor(r, r_lag3, use = "complete.obs"), .groups = "drop")
+
+season_diag %>% print(n = Inf)
+
+# Average across airports
+season_diag %>% group_by(season) %>%
+  summarise(across(c(sd_resid, acf1, acf3), mean))
+```
+
+Residual SD in winter is about 1.7 times the SD in summer, so the winter variance is about 3 times the summer variance. We are clearly violating the constant-variance ARMA assumption
+
+Day-to-day persistence (lag 1) barely changes: One day ahead, an anomaly carries over about the same in every season. That's the most important lag for day 16 forecasts, so the ARMA coefficients themselves aren't badly wrong for any season.
+
+Persistence at lag 3 is somewhat higher in winter: 0.31, versus 0.19–0.25 in the other seasons. The standard error of each correlation is about 0.03 per airport, and smaller once we average across 15 airports. So this gap probably tells us something, not just noise. Winter anomalies (cold outbreaks, persistent highs) last longer. That matters most for days 18–20.
