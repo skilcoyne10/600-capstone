@@ -10,11 +10,14 @@ library(readr)
 library(tidyverse)
 library(dplyr)
 library(astsa)
+library(corrplot)
+library(forecast)
+library(ggrepel)
 ```
 
-```{r}
-setwd("/Users/nathack/Downloads")
+## Load and Clean Data
 
+```{r}
 ## load csv
 
 weather <- read_csv(
@@ -308,14 +311,10 @@ weather_NArm <- weather_NArm %>%
   select(-neighbor_avg)
 ```
 
-# EDA Plots
+## EDA Plots
 
 ```{r}
 colnames(weather_NArm)
-```
-
-```{r}
-library(corrplot)
 ```
 
 ```{r}
@@ -397,8 +396,7 @@ plot(detroit$Min.Sea.Level.PressureIn)
 lines(detroit$Mean.Sea.Level.PressureIn, col = "red", type="o")
 lines(detroit$Max.Sea.Level.PressureIn, col="blue", type="o")
 ```
-
-# Determine Appropriate Sin/Cos Curves
+## Determine Appropriate Sin/Cos Curves
 
 ```{r}
 weather_df <- station_locations %>%
@@ -444,8 +442,9 @@ apply(K_bic,2,which.min)
 # Use K=6 for the shape
 ```
 
-```{r}
 # Examine fit for a few test airports
+
+```{r}
 ## Detroit
 
 detroit_df <- d_train %>%
@@ -497,7 +496,7 @@ lines(fitted4$fitted.values, col = "red")
 # Curves appear to be a reasonable fit across different regions (Detroit-Midwest, Boston-Northeast, LA-West, Atlanta-Southeast)
 ```
 
-# Fit ARMA model for residuals -- determine autocorrelation structure beyond seasonality
+## Fit ARMA model for residuals -- determine autocorrelation structure beyond seasonality
 
 ```{r}
 # Determine ARMA(p,q) orders 
@@ -540,6 +539,7 @@ pacf(resid4)
 
 ```{r}
 # Variance by month -- highest in January, lowest in August
+# perhaps this starts to get at Srijan's question of why the models are doing the best in the summer months and the worst in the winter months
 
 tapply(resid1^2, month(detroit_df$Date),mean)
 tapply(resid2^2, month(lax_df$Date),mean)
@@ -626,7 +626,7 @@ resid4_arma31 <- sarima(resid4, p=3,d=0,q=1)
 # Choose ARMA(3,1) to model errors from seasonality curve
 ```
 
-# Weighting Closest Neighbors by Haversine Distance
+## Weighting Closest Neighbors by Haversine Distance
 
 ```{r}
 hav_dist <- function(lat, lon) {
@@ -692,8 +692,9 @@ plot(D[upper.tri(D)], C[upper.tri(C)], xlab="km",ylab="residual correlation")
 ## Example - Cleveland's highest weighted neighbors: Columbus, Pittsburgh, Detroit, Buffalo, Chicago
 ```
 
+## Look for potentially relevant predictors -- resids vs covariates plots
+
 ```{r}
-# Look for potentially relevant predictors -- resids vs covariates plots
 ## Dew Point
 
 plot(detroit_df$Mean.Dew.PointF, resid1)
@@ -774,7 +775,24 @@ ggplot(bos_df, aes(x=as.factor(Snow),y=resid3))+
 W <- weights(D, bw=500)
 ```
 
-# Combining Seasonal+ARMA model with covariates
+
+```{r}
+# how many airports fall within this weighting threshold?
+within_500 <- rowSums(D <= 500 & D > 0, na.rm = TRUE)
+
+summary_df <- data.frame(
+  airport = rownames(D),
+  airports_within_500km = within_500,
+  row.names = NULL
+)
+summary_df <- summary_df[order(-summary_df$airports_within_500km), ]
+
+print(summary_df)
+summary(within_500) 
+```
+
+
+## Combining Seasonal+ARMA model with covariates
 
 ```{r}
 # Model Steps
@@ -797,9 +815,6 @@ W <- weights(D, bw=500)
 ## Predict a new year
 ```
 
-```{r}
-library(forecast)
-```
 
 ```{r}
 full_series <- function(df, v) {
@@ -1303,5 +1318,340 @@ plot_rmse_by_month(sc, "armax", "Seasonal + ARMA only: RMSE by month, 2014")
 plot_rmse_by_month(cv_res, "pred", "RMSE by Month and Airport")
 ```
 
+```{r}
+# RMSE by year: LOYO CV folds (2005-2013) + 2014 validation year
 
+rmse_year <- rmse_tab(cv_res, by = c("fold", "v")) %>%
+  bind_rows(rmse_tab(sc, by = "v") %>% mutate(fold = 2014)) %>%
+  pivot_longer(starts_with("rmse_"), names_to = "model", names_prefix = "rmse_",
+               values_to = "rmse") %>%
+  mutate(
+    target = factor(sub(".TemperatureF", "", v), levels = c("Min", "Mean", "Max")),
+    model  = factor(model, levels = c("seasonal", "armax", "full"),
+                    labels = c("Seasonal only", "Seasonal + ARMA", "Full model")),
+    split  = ifelse(fold == 2014, "2014 validation", "LOYO CV")
+  )
+
+ggplot(rmse_year, aes(fold, rmse, color = model)) +
+  geom_line(aes(group = interaction(model, split)), linewidth = 0.8) +   # don't connect 2013 -> 2014
+  geom_point(aes(shape = split), size = 2) +
+  geom_vline(xintercept = 2013.5, linetype = "dotted") +
+  scale_x_continuous(breaks = 2005:2014) +
+  facet_wrap(~ target, ncol = 1, scales = "free_y") +
+  labs(x = "Year", y = "RMSE (°F)", color = "Model", shape = NULL,
+       title = "Forecast RMSE by Year (days 16-20, pooled across airports and horizons)") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+```{r}
+# RMSE by year and forecast day (h = 1..5 -> days 16..20)
+
+rmse_year_h <- rmse_tab(cv_res, by = c("fold", "v", "h")) %>%
+  bind_rows(rmse_tab(sc, by = c("v", "h")) %>% mutate(fold = 2014)) %>%
+  pivot_longer(starts_with("rmse_"), names_to = "model", names_prefix = "rmse_",
+               values_to = "rmse") %>%
+  mutate(
+    target = factor(sub(".TemperatureF", "", v), levels = c("Min", "Mean", "Max")),
+    model  = factor(model, levels = c("seasonal", "armax", "full"),
+                    labels = c("Seasonal only", "Seasonal + ARMA", "Full model")),
+    day    = factor(paste("Day", 15 + h), levels = paste("Day", 16:20)),
+    split  = ifelse(fold == 2014, "2014 validation", "LOYO CV")
+  )
+
+ggplot(rmse_year_h, aes(fold, rmse, color = model)) +
+  geom_line(aes(group = interaction(model, split)), linewidth = 0.7) +   # don't connect 2013 -> 2014
+  geom_point(aes(shape = split), size = 1.6) +
+  geom_vline(xintercept = 2013.5, linetype = "dotted") +
+  scale_x_continuous(breaks = seq(2005, 2014, 3)) +
+  facet_grid(target ~ day, scales = "free_y") +
+  labs(x = "Year", y = "RMSE (°F)", color = "Model", shape = NULL,
+       title = "Forecast RMSE by Year and Forecast Day (pooled across airports)") +
+  theme_minimal() +
+  theme(legend.position = "bottom",
+        axis.text.x = element_text(angle = 90, vjust = 0.5, size = 7))
+```
+
+# dig into day 16 
+
+```{r}
+# Day 16 Mean temperature RMSE by year and airport -- 3 models, split into two plots
+
+# Day 16 (h = 1) RMSE by year, per airport and target: LOYO CV folds + 2014 validation
+rmse_d16 <- rmse_tab(filter(cv_res, h == 1), by = c("fold", "v", "Station")) %>%
+  bind_rows(rmse_tab(filter(sc, h == 1), by = c("v", "Station")) %>% mutate(fold = 2014)) %>%
+  mutate(
+    target = factor(sub(".TemperatureF", "", v), levels = c("Min", "Mean", "Max")),
+    split  = ifelse(fold == 2014, "2014 validation", "LOYO CV")
+  )
+
+# Mean temperature only, long format with one row per model
+d16_mean_models <- rmse_d16 %>%
+  filter(target == "Mean") %>%
+  pivot_longer(starts_with("rmse_"), names_to = "model", names_prefix = "rmse_",
+               values_to = "rmse") %>%
+  mutate(model = factor(model, levels = c("seasonal", "armax", "full"),
+                        labels = c("Seasonal only", "Seasonal + ARMA", "Full model")))
+
+plot_d16_models <- function(df, title) {
+  ggplot(df, aes(fold, rmse, color = model)) +
+    geom_line(aes(group = interaction(model, split)), linewidth = 0.7) +   # don't connect 2013 -> 2014
+    geom_point(aes(shape = split), size = 1.5) +
+    geom_vline(xintercept = 2013.5, linetype = "dotted") +
+    scale_x_continuous(breaks = seq(2005, 2014, 3)) +
+    coord_cartesian(ylim = range(d16_mean_models$rmse, na.rm = TRUE)) +   # same y-scale in both plots
+    facet_wrap(~ Station, ncol = 2) +
+    labs(x = "Year", y = "RMSE (°F)", color = "Model", shape = NULL, title = title) +
+    theme_minimal() +
+    theme(legend.position = "bottom",
+          axis.text.x = element_text(angle = 90, vjust = 0.5, size = 7))
+}
+
+stns_all <- sort(unique(d16_mean_models$Station))
+group1 <- stns_all[1:8]
+group2 <- stns_all[9:length(stns_all)]
+
+plot_d16_models(filter(d16_mean_models, Station %in% group1),
+                "Day 16 Mean Temperature RMSE by Year -- Airports 1-8")
+
+plot_d16_models(filter(d16_mean_models, Station %in% group2),
+                "Day 16 Mean Temperature RMSE by Year -- Airports 9-15")
+```
+
+```{r}
+# Day 16 RMSE by year and airport -- split into two plots
+
+plot_d16 <- function(df, title) {
+  ggplot(df, aes(fold, rmse_full, color = target)) +
+    geom_line(aes(group = interaction(target, split)), linewidth = 0.7) +   # don't connect 2013 -> 2014
+    geom_point(aes(shape = split), size = 1.5) +
+    geom_vline(xintercept = 2013.5, linetype = "dotted") +
+    scale_x_continuous(breaks = seq(2005, 2014, 3)) +
+    facet_wrap(~ Station, ncol = 2) +
+    labs(x = "Year", y = "RMSE (°F)", color = "Temperature", shape = NULL, title = title) +
+    theme_minimal() +
+    theme(legend.position = "bottom",
+          axis.text.x = element_text(angle = 90, vjust = 0.5, size = 7))
+}
+
+stns_all <- sort(unique(rmse_d16$Station))
+group1 <- stns_all[1:8]                    # ABQ ... DTW
+group2 <- stns_all[9:length(stns_all)]     # EYW ... TVC
+
+plot_d16(filter(rmse_d16, Station %in% group1),
+         "Day 16 Forecast RMSE by Year (full model) -- Airports 1-8")
+
+plot_d16(filter(rmse_d16, Station %in% group2),
+         "Day 16 Forecast RMSE by Year (full model) -- Airports 9-15")
+```
+
+```{r}
+# Day 16 Mean temperature RMSE by year -- all airports on one plot (full model)
+
+d16_mean <- rmse_d16 %>% filter(target == "Mean")
+
+ggplot(d16_mean, aes(fold, rmse_full, color = Station)) +
+  geom_line(aes(group = interaction(Station, split)), linewidth = 0.7) +   # don't connect 2013 -> 2014
+  geom_point(aes(shape = split), size = 1.8) +
+  ggrepel::geom_text_repel(data = filter(d16_mean, fold == 2013), aes(label = Station),
+                           nudge_x = 0.3, direction = "y", size = 2.8, show.legend = FALSE) +  # label line ends
+  geom_vline(xintercept = 2013.5, linetype = "dotted") +
+  scale_x_continuous(breaks = 2005:2014, expand = expansion(mult = c(0.02, 0.08))) +
+  labs(x = "Year", y = "RMSE (°F)", color = "Airport", shape = NULL,
+       title = "Day 16 Mean Temperature Forecast RMSE by Year and Airport (full model)") +
+  theme_minimal() +
+  theme(legend.position = "right")
+```
+# repeat previous 3 plots for day 20 - very different than 16
+
+```{r}
+# Day 20 Mean temperature RMSE by year and airport -- 3 models, split into two plots
+
+# Day 20 (h = 5) RMSE by year, per airport and target: LOYO CV folds + 2014 validation
+rmse_d20 <- rmse_tab(filter(cv_res, h == 5), by = c("fold", "v", "Station")) %>%
+  bind_rows(rmse_tab(filter(sc, h == 5), by = c("v", "Station")) %>% mutate(fold = 2014)) %>%
+  mutate(
+    target = factor(sub(".TemperatureF", "", v), levels = c("Min", "Mean", "Max")),
+    split  = ifelse(fold == 2014, "2014 validation", "LOYO CV")
+  )
+
+# Mean temperature only, long format with one row per model
+d20_mean_models <- rmse_d20 %>%
+  filter(target == "Mean") %>%
+  pivot_longer(starts_with("rmse_"), names_to = "model", names_prefix = "rmse_",
+               values_to = "rmse") %>%
+  mutate(model = factor(model, levels = c("seasonal", "armax", "full"),
+                        labels = c("Seasonal only", "Seasonal + ARMA", "Full model")))
+
+plot_d20_models <- function(df, title) {
+  ggplot(df, aes(fold, rmse, color = model)) +
+    geom_line(aes(group = interaction(model, split)), linewidth = 0.7) +   # don't connect 2013 -> 2014
+    geom_point(aes(shape = split), size = 1.5) +
+    geom_vline(xintercept = 2013.5, linetype = "dotted") +
+    scale_x_continuous(breaks = seq(2005, 2014, 3)) +
+    coord_cartesian(ylim = range(d20_mean_models$rmse, na.rm = TRUE)) +   # same y-scale in both plots
+    facet_wrap(~ Station, ncol = 2) +
+    labs(x = "Year", y = "RMSE (°F)", color = "Model", shape = NULL, title = title) +
+    theme_minimal() +
+    theme(legend.position = "bottom",
+          axis.text.x = element_text(angle = 90, vjust = 0.5, size = 7))
+}
+
+stns_all <- sort(unique(d20_mean_models$Station))
+group1 <- stns_all[1:8]
+group2 <- stns_all[9:length(stns_all)]
+
+plot_d20_models(filter(d20_mean_models, Station %in% group1),
+                "Day 20 Mean Temperature RMSE by Year -- Airports 1-8")
+
+plot_d20_models(filter(d20_mean_models, Station %in% group2),
+                "Day 20 Mean Temperature RMSE by Year -- Airports 9-15")
+```
+
+```{r}
+# Day 20 RMSE by year and airport -- split into two plots
+
+plot_d20 <- function(df, title) {
+  ggplot(df, aes(fold, rmse_full, color = target)) +
+    geom_line(aes(group = interaction(target, split)), linewidth = 0.7) +   # don't connect 2013 -> 2014
+    geom_point(aes(shape = split), size = 1.5) +
+    geom_vline(xintercept = 2013.5, linetype = "dotted") +
+    scale_x_continuous(breaks = seq(2005, 2014, 3)) +
+    facet_wrap(~ Station, ncol = 2) +
+    labs(x = "Year", y = "RMSE (°F)", color = "Temperature", shape = NULL, title = title) +
+    theme_minimal() +
+    theme(legend.position = "bottom",
+          axis.text.x = element_text(angle = 90, vjust = 0.5, size = 7))
+}
+
+stns_all <- sort(unique(rmse_d20$Station))
+group1 <- stns_all[1:8]                    # ABQ ... DTW
+group2 <- stns_all[9:length(stns_all)]     # EYW ... TVC
+
+plot_d20(filter(rmse_d20, Station %in% group1),
+         "Day 20 Forecast RMSE by Year (full model) -- Airports 1-8")
+
+plot_d20(filter(rmse_d20, Station %in% group2),
+         "Day 20 Forecast RMSE by Year (full model) -- Airports 9-15")
+```
+
+```{r}
+# Day 20 Mean temperature RMSE by year -- all airports on one plot (full model)
+
+d20_mean <- rmse_d20 %>% filter(target == "Mean")
+
+ggplot(d20_mean, aes(fold, rmse_full, color = Station)) +
+  geom_line(aes(group = interaction(Station, split)), linewidth = 0.7) +   # don't connect 2013 -> 2014
+  geom_point(aes(shape = split), size = 1.8) +
+  ggrepel::geom_text_repel(data = filter(d20_mean, fold == 2013), aes(label = Station),
+                           nudge_x = 0.3, direction = "y", size = 2.8, show.legend = FALSE) +  # label line ends
+  geom_vline(xintercept = 2013.5, linetype = "dotted") +
+  scale_x_continuous(breaks = 2005:2014, expand = expansion(mult = c(0.02, 0.08))) +
+  labs(x = "Year", y = "RMSE (°F)", color = "Airport", shape = NULL,
+       title = "Day 20 Mean Temperature Forecast RMSE by Year and Airport (full model)") +
+  theme_minimal() +
+  theme(legend.position = "right")
+```
+
+## Variance by month plots 
+In case we want them in our final presentation
+
+```{r}
+# Variance of daily mean temperature by month, for each test airport
+# Variance computed within each month-year, then summarized across years
+
+var_my <- wx %>%
+  filter(Station %in% test_airports) %>%
+  mutate(Station = droplevels(factor(Station)), yr = year(Date), mo = month(Date)) %>%
+  group_by(Station, yr, mo) %>%
+  summarise(var_t = var(Mean.TemperatureF, na.rm = TRUE),
+            n     = sum(!is.na(Mean.TemperatureF)), .groups = "drop") %>%
+  filter(n >= 20)                                   # skip months with lots of missing days
+
+var_summ <- var_my %>%
+  group_by(Station, mo) %>%
+  summarise(med = median(var_t),
+            q25 = quantile(var_t, 0.25),
+            q75 = quantile(var_t, 0.75), .groups = "drop")
+
+ggplot(var_summ, aes(mo, med, color = Station, fill = Station)) +
+  geom_ribbon(aes(ymin = q25, ymax = q75), alpha = 0.08, color = NA) +   # year-to-year spread (IQR)
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.3) +
+  ggrepel::geom_text_repel(data = filter(var_summ, mo == 12), aes(label = Station),
+                           nudge_x = 0.4, direction = "y", size = 2.8, show.legend = FALSE) +
+  scale_x_continuous(breaks = 1:12, labels = month.abb, expand = expansion(mult = c(0.02, 0.08))) +
+  labs(x = NULL, y = expression("Variance of daily mean temp ("*degree*F^2*")"),
+       color = "Airport", fill = "Airport",
+       title = "Within-Month Variance of Daily Mean Temperature by Airport",
+       subtitle = "Line = median across years (2005-2014); band = interquartile range across years") +
+  theme_minimal() +
+  theme(legend.position = "right")
+```
+
+```{r}
+# Variance of daily min temperature by month, for each test airport
+# Variance computed within each month-year, then summarized across years
+
+var_my_min <- wx %>%
+  filter(Station %in% test_airports) %>%
+  mutate(Station = droplevels(factor(Station)), yr = year(Date), mo = month(Date)) %>%
+  group_by(Station, yr, mo) %>%
+  summarise(var_t = var(Min.TemperatureF, na.rm = TRUE),
+            n     = sum(!is.na(Min.TemperatureF)), .groups = "drop") %>%
+  filter(n >= 20)                                   # skip months with lots of missing days
+
+var_summ_min <- var_my_min %>%
+  group_by(Station, mo) %>%
+  summarise(med = median(var_t),
+            q25 = quantile(var_t, 0.25),
+            q75 = quantile(var_t, 0.75), .groups = "drop")
+
+ggplot(var_summ_min, aes(mo, med, color = Station, fill = Station)) +
+  geom_ribbon(aes(ymin = q25, ymax = q75), alpha = 0.08, color = NA) +   # year-to-year spread (IQR)
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.3) +
+  ggrepel::geom_text_repel(data = filter(var_summ_min, mo == 12), aes(label = Station),
+                           nudge_x = 0.4, direction = "y", size = 2.8, show.legend = FALSE) +
+  scale_x_continuous(breaks = 1:12, labels = month.abb, expand = expansion(mult = c(0.02, 0.08))) +
+  labs(x = NULL, y = expression("Variance of daily min temp ("*degree*F^2*")"),
+       color = "Airport", fill = "Airport",
+       title = "Within-Month Variance of Daily Minimum Temperature by Airport",
+       subtitle = "Line = median across years (2005-2014); band = interquartile range across years") +
+  theme_minimal() +
+  theme(legend.position = "right")
+```
+
+```{r}
+# Variance of daily max temperature by month, for each test airport
+# Variance computed within each month-year, then summarized across years
+
+var_my_max <- wx %>%
+  filter(Station %in% test_airports) %>%
+  mutate(Station = droplevels(factor(Station)), yr = year(Date), mo = month(Date)) %>%
+  group_by(Station, yr, mo) %>%
+  summarise(var_t = var(Max.TemperatureF, na.rm = TRUE),
+            n     = sum(!is.na(Max.TemperatureF)), .groups = "drop") %>%
+  filter(n >= 20)                                   # skip months with lots of missing days
+
+var_summ_max <- var_my_max %>%
+  group_by(Station, mo) %>%
+  summarise(med = median(var_t),
+            q25 = quantile(var_t, 0.25),
+            q75 = quantile(var_t, 0.75), .groups = "drop")
+
+ggplot(var_summ_max, aes(mo, med, color = Station, fill = Station)) +
+  geom_ribbon(aes(ymin = q25, ymax = q75), alpha = 0.08, color = NA) +   # year-to-year spread (IQR)
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.3) +
+  ggrepel::geom_text_repel(data = filter(var_summ_max, mo == 12), aes(label = Station),
+                           nudge_x = 0.4, direction = "y", size = 2.8, show.legend = FALSE) +
+  scale_x_continuous(breaks = 1:12, labels = month.abb, expand = expansion(mult = c(0.02, 0.08))) +
+  labs(x = NULL, y = expression("Variance of daily max temp ("*degree*F^2*")"),
+       color = "Airport", fill = "Airport",
+       title = "Within-Month Variance of Daily Maximum Temperature by Airport",
+       subtitle = "Line = median across years (2005-2014); band = interquartile range across years") +
+  theme_minimal() +
+  theme(legend.position = "right")
+```
 
