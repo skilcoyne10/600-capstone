@@ -669,7 +669,7 @@ rmse_year_h_season_sv <- bind_rows(lapply(names(season_sets_sv), function(s) {
     summarise(`Seasonal only`   = sqrt(mean((actual - clim)^2,    na.rm = TRUE)),
               `Seasonal + ARMA` = sqrt(mean((actual - armax)^2,   na.rm = TRUE)),
               `Full model`      = sqrt(mean((actual - pred)^2,    na.rm = TRUE)),
-              `Option A (full)` = sqrt(mean((actual - pred_sv)^2, na.rm = TRUE)),
+              `New Option` = sqrt(mean((actual - pred_sv)^2, na.rm = TRUE)),
               .groups = "drop") %>%
     mutate(season = s)
 })) %>%
