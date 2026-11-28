@@ -434,7 +434,7 @@ targets <- c("Max.TemperatureF","Mean.TemperatureF","Min.TemperatureF")
 
 K_bic <- sapply(test_airports, function(st) {
   df <- filter(d_train, Station==st) 
-  sapply(1:6, function(k) BIC(lm(wx$Mean.TemperatureF~season_basis(wx$Date, k))))
+  sapply(1:6, function(k) BIC(lm(df$Mean.TemperatureF~season_basis(df$Date, k)))) # choose k for each airport
 })
 
 apply(K_bic,2,which.min)
@@ -1270,6 +1270,123 @@ rmse_tab(sc)                    # min/mean/max x days 1-5 (h = 1..5)
 rmse_tab(sc, by = "v")          # one RMSE per target, all five days together
 rmse_tab(sc, by = c("v", "Station"))   # by airport
 ```
+
+# short departure to do a quick sensitivity check on K
+Result: RMSE is not sensitive to the number of harmonics
+
+```{r}
+# Sensitivity check: does the number of harmonics K change forecast accuracy?
+# Refits the full pipeline for each K, scores on the 2014 validation year
+# All functions here are renamed copies (_K) -- original functions are untouched
+
+K_of <- function(fit) sum(grepl("^s\\d+$", names(coef(fit))))   # recover K from a fitted model
+
+origin_fc_K <- function(fit, dates15, y15, h = 5) {
+  k <- K_of(fit)
+  refit <- Arima(y15, model = fit, xreg = season_basis(dates15, k))
+  as.numeric(forecast(refit, h = h, xreg = season_basis(max(dates15) + 1:h, k))$mean)
+}
+
+seasonal_mean_K <- function(fit, dates) {
+  cf <- coef(fit); X <- season_basis(dates, K_of(fit))
+  as.numeric(cf["intercept"] + X %*% cf[colnames(X)])
+}
+
+make_rows_K <- function(dat, fits) {
+  rows <- list()
+  for (st in test_airports) {
+    dst <- dat %>% filter(Station == st) %>% mutate(yr = year(Date), mo = month(Date), dom = mday(Date))
+    for (tv in targets) for (y in unique(dst$yr)) for (m in 1:12) {
+      b15 <- filter(dst, yr == y, mo == m, dom <= 15) %>% arrange(Date)
+      act <- filter(dst, yr == y, mo == m, dom >= 16, dom <= 20) %>% arrange(Date)
+      if (nrow(b15) != 15 || nrow(act) != 5) next
+      rows[[length(rows)+1]] <- tibble(Station = st, v = tv, yr = y, mo = m, h = 1:5,
+        fc = origin_fc_K(fits[[st]][[tv]], b15$Date, b15[[tv]]), actual = act[[tv]])
+    }}
+  bind_rows(rows)
+}
+
+fit_pipeline_K <- function(train, W, K_use) {
+  fits <- list()
+  for (st in test_airports) { fits[[st]] <- list()
+    for (tv in targets) {
+      g <- full_series(filter(train, Station == st), tv)
+      fits[[st]][[tv]] <- Arima(g[[tv]], order = arma_order, xreg = season_basis(g$Date, K_use))
+    }}
+  F_tr  <- add_nbr(make_F(train), W)
+  xcols <- setdiff(names(F_tr), c("Station", "yr", "mo"))
+  orig  <- make_rows_K(train, fits) %>% left_join(F_tr, by = c("Station", "yr", "mo")) %>%
+           mutate(err = actual - fc)
+  fit2 <- list()
+  for (tv in targets) for (hh in 1:5) {
+    dd <- orig %>% filter(v == !!tv, h == !!hh) %>% na.omit()
+    X <- as.matrix(dd[, xcols]); foldid <- as.integer(factor(dd$yr))
+    best <- cv.glmnet(X, dd$err, alpha = 1, foldid = foldid)
+    best$alpha <- 1
+    fit2[[paste(tv, hh)]] <- best
+  }
+  list(fits = fits, fit2 = fit2, xcols = xcols)
+}
+
+predict_pipeline_K <- function(mod, newdata, W_new) {
+  F_new <- add_nbr(make_F(newdata), W_new)
+  nd <- newdata %>% mutate(yr = year(Date), mo = month(Date), dom = mday(Date))
+  out <- list()
+  for (st in test_airports) for (tv in targets) for (y in unique(nd$yr)) for (m in 1:12) {
+    blk <- nd %>% filter(Station == st, yr == y, mo == m, dom <= 15) %>% arrange(Date)
+    fr  <- F_new %>% filter(Station == st, yr == y, mo == m)
+    if (nrow(blk) != 15 || nrow(fr) != 1) next
+    fc   <- origin_fc_K(mod$fits[[st]][[tv]], blk$Date, blk[[tv]])
+    x    <- as.matrix(fr[, mod$xcols])
+    corr <- sapply(1:5, function(hh) as.numeric(predict(mod$fit2[[paste(tv, hh)]], newx = x, s = "lambda.min")))
+    out[[length(out)+1]] <- tibble(Station = st, v = tv, yr = y, mo = m, h = 1:5,
+                                   date = max(blk$Date) + 1:5, armax = fc, pred = fc + corr)
+  }
+  bind_rows(out)
+}
+
+score_preds_K <- function(p, dat, mod) {
+  truth <- dat %>% select(Station, date = Date, all_of(targets)) %>%
+    pivot_longer(all_of(targets), names_to = "v", values_to = "actual")
+  p %>% group_by(Station, v) %>%
+    mutate(clim = seasonal_mean_K(mod$fits[[cur_group()$Station]][[cur_group()$v]], date)) %>%
+    ungroup() %>% left_join(truth, by = c("Station", "v", "date"))
+}
+
+# ---- Run the sensitivity check ----
+
+K_grid <- c(3, 4, 5, 6)     # median BIC choice was 4; most airports chose 3-5
+
+sens <- bind_rows(lapply(K_grid, function(k) {
+  cat("Fitting K =", k, "...\n")                  # slow: full pipeline per K
+  set.seed(600)
+  mod_k <- fit_pipeline_K(train, W, k)
+  p_k   <- predict_pipeline_K(mod_k, valid, W)
+  score_preds_K(p_k, valid, mod_k) %>% mutate(K = k)
+}))
+
+# RMSE by target and K (all five days pooled)
+rmse_tab(sens, by = c("v", "K"))
+
+# Full-model RMSE side by side -- the main comparison
+rmse_tab(sens, by = c("v", "K")) %>%
+  select(v, K, rmse_full) %>%
+  pivot_wider(names_from = K, names_prefix = "K = ", values_from = rmse_full)
+
+# Full-model RMSE by forecast day
+rmse_tab(sens, by = c("v", "h", "K")) %>%
+  mutate(target = factor(sub(".TemperatureF", "", v), levels = c("Min", "Mean", "Max")),
+         day = 15 + h) %>%
+  ggplot(aes(day, rmse_full, color = factor(K))) +
+  geom_line(linewidth = 0.8) + geom_point(size = 1.8) +
+  facet_wrap(~ target) +
+  scale_x_continuous(breaks = 16:20) +
+  labs(x = "Forecast day", y = "RMSE (°F)", color = "K",
+       title = "Sensitivity of Full-Model RMSE to Number of Harmonics (2014 validation)") +
+  theme_minimal()
+```
+
+# back to Leave-one-year-out CV
 
 ```{r}
 loyo_cv <- function(dat, W, years = sort(unique(year(dat$Date)))) { # Leave-one-year-out cross validation
