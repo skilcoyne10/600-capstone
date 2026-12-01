@@ -626,13 +626,13 @@ rmse_year_h_sv <- all4_sv %>%
   summarise(`Seasonal only`   = sqrt(mean((actual - clim)^2,    na.rm = TRUE)),
             `Seasonal + ARMA` = sqrt(mean((actual - armax)^2,   na.rm = TRUE)),
             `Full model`      = sqrt(mean((actual - pred)^2,    na.rm = TRUE)),
-            `Option A (full)` = sqrt(mean((actual - pred_sv)^2, na.rm = TRUE)),
+            `New Option` = sqrt(mean((actual - pred_sv)^2, na.rm = TRUE)),
             .groups = "drop") %>%
   pivot_longer(-c(fold, v, h), names_to = "model", values_to = "rmse") %>%
   mutate(
     target = factor(sub(".TemperatureF", "", v), levels = c("Min", "Mean", "Max")),
     model  = factor(model, levels = c("Seasonal only", "Seasonal + ARMA",
-                                      "Full model", "New option")),
+                                      "Full model", "New Option")),
     day    = factor(paste("Day", 15 + h), levels = paste("Day", 16:20)),
     split  = ifelse(fold == 2014, "2014 validation", "LOYO CV")
   )

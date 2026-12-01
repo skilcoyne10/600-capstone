@@ -1,0 +1,898 @@
+---
+title: "EDA_take1"
+output: html_document
+date: "2026-11-12"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## load necessary packages
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(readr)
+library(airportr)
+library(ggplot2)
+library(sf)
+library(RColorBrewer)
+```
+
+## Load data
+
+```{r}
+# load rda
+load("weather.rda")
+weather_orig <- weather
+```
+
+```{r}
+# load csv
+weather <- read_csv(
+  "weather.csv",
+  col_types = cols(.default = col_character())   # avoid type conflicts when stacking
+)
+```
+
+## Format data so each airport doesn't have its own column
+
+```{r}
+weather_long <- weather %>%
+  rename(Date = 1) %>% # first column has a blank header
+  pivot_longer(
+    cols = -Date,
+    names_to = c("Station", ".value"),
+    names_pattern = "^([A-Z]{3})_(.*)$" # e.g. TUS_Min.VisibilityMiles -> TUS, Min.VisibilityMiles
+  ) %>%
+  mutate(
+    Date    = as.Date(Date),  # base R handles "2005-1-1"
+    Station = factor(Station),
+    PrecipitationIn = if_else(PrecipitationIn == "T", "0.0001", PrecipitationIn) # "T" = trace
+  ) %>%
+  type_convert()  
+
+weather_long <- weather_long %>% arrange(Station, Date)
+
+weather_long <- weather_long %>% rename(Mean.Dew.PointF = MeanDew.PointF)
+weather_long <- weather_long %>% rename(Min.Dew.PointF = Min.DewpointF)
+```
+get a sense of missing vars 
+
+```{r}
+# Count of NAs: one row per Station, one column per variable
+na_counts <- weather_long %>%
+  group_by(Station) %>%
+  summarise(across(-Date, ~ sum(is.na(.x))), .groups = "drop")
+
+na_long <- na_counts %>%
+  pivot_longer(-Station, names_to = "Variable", values_to = "n_NA") %>%
+  filter(n_NA > 0, Variable != "Events") %>%
+  arrange(desc(n_NA))
+
+print(na_long, n = 25)
+```
+
+fill in some missing values when appropriate
+
+```{r}
+weather_long <- weather_long %>%
+  mutate(PrecipitationIn = replace_na(PrecipitationIn, 0))
+```
+
+need to talk about filling in with average of the days around it
+
+```{r}
+fill_neighbors <- function(x) {
+  idx <- which(is.na(x))
+  obs <- which(!is.na(x))
+  if (length(idx) == 0 || length(obs) == 0) return(x)
+  out <- x
+  for (i in idx) {
+    prev <- obs[obs < i]
+    nxt  <- obs[obs > i]
+    p <- if (length(prev)) x[max(prev)] else NA
+    n <- if (length(nxt))  x[min(nxt)]  else NA
+    out[i] <- mean(c(p, n), na.rm = TRUE)
+  }
+  out
+}
+
+# Station/Variable combos with 1-5 NAs (Events is text, so it's excluded)
+fill_targets <- na_counts %>%
+  pivot_longer(-Station, names_to = "Variable", values_to = "n_NA") %>%
+  filter(n_NA > 0, n_NA <= 5, Variable != "Events")
+
+# Make sure rows are in time order within each station
+weather_long <- weather_long %>% arrange(Station, Date)
+
+# Fill in only those combos
+for (k in seq_len(nrow(fill_targets))) {
+  s <- as.character(fill_targets$Station[k])
+  v <- fill_targets$Variable[k]
+  rows <- weather_long$Station == s
+  weather_long[[v]][rows] <- fill_neighbors(weather_long[[v]][rows])
+}
+
+# Check: recompute NA counts and look at what's left
+na_counts_after <- weather_long %>%
+  group_by(Station) %>%
+  summarise(across(-c(Date, Events), ~ sum(is.na(.x))), .groups = "drop")
+
+na_long_after <- na_counts_after %>%
+  pivot_longer(-Station, names_to = "Variable", values_to = "n_NA") %>%
+  filter(n_NA > 0, Variable != "Events") %>%
+  arrange(desc(n_NA))
+```
+
+## Look at weird max temperatures
+
+"2014-05-06" SLC has max temp of 621207
+"2009-06-02" DEN has max temp of 54112
+
+```{r}
+sum(is.na(weather_long$Max.TemperatureF)) # should be 0
+
+idx <- which(weather_long$Max.TemperatureF > 150 | weather_long$Max.TemperatureF < -50)
+weather_long$Max.TemperatureF[idx] <- NA
+
+weather_long$Max.TemperatureF <- fill_neighbors(weather_long$Max.TemperatureF)
+
+slc <- weather_long %>%
+  filter(Station == "SLC") %>%
+  arrange(Date)
+
+threshold <- 100
+
+ggplot(slc, aes(Max.TemperatureF)) +
+  geom_histogram(binwidth = 2, fill = "grey70", color = "white") +
+  geom_vline(xintercept = threshold, color = "cornflowerblue", linetype = "dashed") +
+  theme_minimal()
+```
+
+look at all max temperatures
+
+```{r}
+ggplot(weather_long, aes(x = "", y = Max.TemperatureF)) +
+  geom_boxplot(fill = "grey85", outlier.alpha = 0.4) +
+  labs(x = NULL, y = "Max Temperature (°F)") +
+  theme_minimal()
+```
+
+some weird weather behavior here
+
+```{r}
+weather_long[248029:248031,]
+```
+
+```{r, warning=FALSE}
+highlight <- c("ABQ", "ATL", "BOS", "DEN", "DFW", "DLH", "DTW",
+               "EYW", "IAD", "LAN", "LAX", "SEA", "SFO", "SLC", "TVC")
+
+plot_data <- weather_long %>%
+  mutate(
+    Station   = reorder(Station, Max.TemperatureF, median, na.rm = TRUE),
+    Highlight = Station %in% highlight
+  )
+
+station_order <- levels(plot_data$Station)   # same order as the x axis
+
+ggplot(plot_data, aes(x = Station, y = Max.TemperatureF, fill = Highlight)) +
+  geom_boxplot(outlier.size = 0.6, outlier.alpha = 0.4, linewidth = 0.3) +
+  scale_fill_manual(
+    values = c(`FALSE` = "grey85", `TRUE` = "cornflowerblue"),
+    labels = c("Other Stations", "Test Set"),
+    name = NULL
+  ) +
+  labs(x = "Station", y = "Max Temperature (°F)") +
+  theme_minimal() +
+  theme(
+    legend.position = "top",
+    axis.text.x = element_text(
+      angle = 90, vjust = 0.5, hjust = 1, size = 6,
+      face  = ifelse(station_order %in% highlight, "bold", "plain"),
+      color = ifelse(station_order %in% highlight, "cornflowerblue", "grey30")
+    )
+  )
+```
+
+## Look at weird min temperatures
+
+"2009-06-02" DEN has min temp of 461159
+"2009-05-09" TUL has min temp of 6012
+"2014-03-26" MAF has min temp of -1000
+
+```{r}
+sum(is.na(weather_long$Min.TemperatureF)) # should be 0
+
+idx <- which(weather_long$Min.TemperatureF > 150 | weather_long$Min.TemperatureF < -50)
+weather_long$Min.TemperatureF[idx] <- NA
+
+weather_long$Min.TemperatureF <- fill_neighbors(weather_long$Min.TemperatureF)
+```
+
+```{r}
+idx <- which(weather_long$Min.TemperatureF < -25)
+t <- weather_long[idx,]
+```
+
+```{r}
+ggplot(weather_long, aes(x = "", y = Min.TemperatureF)) +
+  geom_boxplot(fill = "grey85", outlier.alpha = 0.4) +
+  labs(x = NULL, y = "Min Temperature (°F)") +
+  theme_minimal()
+```
+
+```{r, warning=FALSE}
+highlight <- c("ABQ", "ATL", "BOS", "DEN", "DFW", "DLH", "DTW",
+               "EYW", "IAD", "LAN", "LAX", "SEA", "SFO", "SLC", "TVC")
+
+plot_data <- weather_long %>%
+  mutate(
+    Station   = reorder(Station, Min.TemperatureF, median, na.rm = TRUE),
+    Highlight = Station %in% highlight
+  )
+
+station_order <- levels(plot_data$Station)   # same order as the x axis
+
+ggplot(plot_data, aes(x = Station, y = Min.TemperatureF, fill = Highlight)) +
+  geom_boxplot(outlier.size = 0.6, outlier.alpha = 0.4, linewidth = 0.3) +
+  scale_fill_manual(
+    values = c(`FALSE` = "grey85", `TRUE` = "cornflowerblue"),
+    labels = c("Other Stations", "Test Set"),
+    name = NULL
+  ) +
+  labs(x = "Station", y = "Min Temperature (°F)") +
+  theme_minimal() +
+  theme(
+    legend.position = "top",
+    axis.text.x = element_text(
+      angle = 90, vjust = 0.5, hjust = 1, size = 6,
+      face  = ifelse(station_order %in% highlight, "bold", "plain"),
+      color = ifelse(station_order %in% highlight, "cornflowerblue", "grey30")
+    )
+  )
+```
+
+## Look at weird mean temperatures
+
+```{r}
+ggplot(weather_long, aes(x = "", y = Mean.TemperatureF)) +
+  geom_boxplot(fill = "grey85", outlier.alpha = 0.4) +
+  labs(x = NULL, y = "Mean Temperature (°F)") +
+  theme_minimal()
+```
+
+```{r}
+idx <- which(weather_long$Mean.TemperatureF < -10)
+t <- weather_long[idx,]
+```
+
+```{r, warning=FALSE}
+highlight <- c("ABQ", "ATL", "BOS", "DEN", "DFW", "DLH", "DTW",
+               "EYW", "IAD", "LAN", "LAX", "SEA", "SFO", "SLC", "TVC")
+
+plot_data <- weather_long %>%
+  mutate(
+    Station   = reorder(Station, Mean.TemperatureF, median, na.rm = TRUE),
+    Highlight = Station %in% highlight
+  )
+
+station_order <- levels(plot_data$Station)   # same order as the x axis
+
+ggplot(plot_data, aes(x = Station, y = Mean.TemperatureF, fill = Highlight)) +
+  geom_boxplot(outlier.size = 0.6, outlier.alpha = 0.4, linewidth = 0.3) +
+  scale_fill_manual(
+    values = c(`FALSE` = "grey85", `TRUE` = "cornflowerblue"),
+    labels = c("Other Stations", "Test Set"),
+    name = NULL
+  ) +
+  labs(x = "Station", y = "Mean Temperature (°F)") +
+  theme_minimal() +
+  theme(
+    legend.position = "top",
+    axis.text.x = element_text(
+      angle = 90, vjust = 0.5, hjust = 1, size = 6,
+      face  = ifelse(station_order %in% highlight, "bold", "plain"),
+      color = ifelse(station_order %in% highlight, "cornflowerblue", "grey30")
+    )
+  )
+```
+
+## compare min, mean, max temps
+
+what to do here?
+
+```{r}
+bad_temps <- weather_long %>%
+  mutate(row = row_number()) %>%
+  filter(Min.TemperatureF > Mean.TemperatureF | Max.TemperatureF < Mean.TemperatureF) %>%
+  mutate(problem = case_when(
+    Min.TemperatureF > Max.TemperatureF  ~ "min > max",
+    Min.TemperatureF > Mean.TemperatureF ~ "min > mean",
+    Max.TemperatureF < Mean.TemperatureF ~ "max < mean"
+  )) %>%
+  select(row, Date, Station, Min.TemperatureF, Mean.TemperatureF, Max.TemperatureF, problem)
+
+bad_temps
+bad_temps %>% count(problem)
+bad_temps %>% count(Station, sort = TRUE) 
+```
+
+## Add some geographic information
+
+```{r}
+stns <- levels(weather_long$Station)
+
+station_locations <- airportr::airports %>%
+  filter(IATA %in% stns) %>%
+  select(Station = IATA, Name, City, Country, Latitude, Longitude, Altitude, Timezone)
+
+setdiff(stns, station_locations$Station)   # any codes not found
+
+new_row <- data.frame(Station = "AIY", Name = "Atlantic City Municipal Airport (Bader Field)", 
+                      City = "Atlantic City", Country = "United States", 
+                      Latitude = 39.36000, Longitude = -74.45611, Altitude = 8, # ft MSL
+                      Timezone = "American/New_York")
+station_locations <- rbind(station_locations, new_row)
+
+new_row <- data.frame(Station = "UNV", Name = "State College Regional Airport", 
+                      City = "State College", Country = "United States", 
+                      Latitude = 40.85000, Longitude = -77.84758, Altitude = 1231.3, # ft MSL
+                      Timezone = "American/New_York")
+station_locations <- rbind(station_locations, new_row)
+rm(new_row, stns)
+```
+
+## Make some geographic plots
+
+```{r}
+# State outlines as an sf object (from the maps package, so no extra download)
+states <- st_as_sf(maps::map("state", plot = FALSE, fill = TRUE))
+
+# Stations as an sf object (lon/lat in WGS84)
+stations_sf <- station_locations %>%
+  filter(!is.na(Latitude), !is.na(Longitude)) %>%
+  st_as_sf(coords = c("Longitude", "Latitude"), crs = 4326)
+
+ggplot() +
+  geom_sf(data = states, fill = "grey96", color = "grey70", linewidth = 0.2) +
+  geom_sf(data = stations_sf, color = "black", size = 2, alpha = 0.8) +
+  coord_sf(crs = st_crs(5070)) +          # Albers equal-area for the lower 48
+  labs(title = "Airport Locations") +
+  theme_void() +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+```
+
+## plot of mean temperature geographically
+
+```{r}
+highlight <- c("ABQ", "ATL", "BOS", "DEN", "DFW", "DLH", "DTW",
+               "EYW", "IAD", "LAN", "LAX", "SEA", "SFO", "SLC", "TVC")
+
+# Stations as an sf object (lon/lat in WGS84)
+stations_sf <- station_locations %>%
+  filter(!is.na(Latitude), !is.na(Longitude)) %>%
+  st_as_sf(coords = c("Longitude", "Latitude"), crs = 4326)
+
+station_stats <- weather_long %>%
+  group_by(Station) %>%
+  summarise(MeanTemp = mean(Mean.TemperatureF, na.rm = TRUE),
+            MaxTemp = mean(Max.TemperatureF, na.rm = TRUE), 
+            MinTemp = mean(Min.TemperatureF, na.rm = TRUE), 
+            .groups = "drop") %>%
+  mutate(Station = as.character(Station))
+
+stations_sf <- stations_sf %>% left_join(station_stats, by = "Station")
+
+ggplot() +
+  geom_sf(data = states, fill = "grey96", color = "grey70", linewidth = 0.2) +
+  geom_sf(data = stations_sf, aes(fill = MeanTemp), 
+          size = 3, color = "black", shape = 21, stroke = 0.4, alpha = 1) +
+  scale_fill_distiller(
+   palette = "RdYlBu",       # any Brewer palette name
+   name = "Mean Temp (°F)",
+   limits = c(40, 80),
+   breaks = seq(40, 80, by = 10),
+   labels = function(x) paste0(x, "°")
+  ) +
+  coord_sf(crs = st_crs(5070)) +
+  theme_void()
+```
+
+```{r}
+highlight <- c("ABQ", "ATL", "BOS", "DEN", "DFW", "DLH", "DTW",
+               "EYW", "IAD", "LAN", "LAX", "SEA", "SFO", "SLC", "TVC")
+
+stations_sf <- stations_sf %>%
+  mutate(Highlight = Station %in% highlight)
+
+ggplot() +
+  geom_sf(data = states, fill = "grey96", color = "grey70", linewidth = 0.2) +
+
+  # background stations: small, thin outline, slightly transparent
+  geom_sf(data = filter(stations_sf, !Highlight),
+          aes(fill = MeanTemp),
+          shape = 21, color = "grey30", size = 3, stroke = 0.3, alpha = 1) +
+
+  # highlighted stations: larger, thick black outline, drawn on top
+  geom_sf(data = filter(stations_sf, Highlight),
+          aes(fill = MeanTemp),
+          shape = 24, color = "black", size = 4.5, stroke = 1, alpha = 1) +
+
+  # labels for highlighted stations only
+  geom_sf_text(data = filter(stations_sf, Highlight),
+               aes(label = Station),
+               size = 2.5, fontface = "bold",
+               nudge_x = 50000,    # positive = right
+               nudge_y = 50000,     # positive = up
+               hjust = 0, vjust = 0) + # anchors the text's bottom-right corner at the nudged spot 
+
+  scale_fill_distiller(
+   palette = "RdYlBu",       # any Brewer palette name
+   name = "Mean Temp (°F)",
+   limits = c(40, 80),
+   breaks = seq(40, 80, by = 10),
+   labels = function(x) paste0(x, "°")
+  ) +
+  coord_sf(crs = st_crs(5070)) +
+  theme_void()
+```
+
+## plot of max temperature geographically
+
+```{r}
+ggplot() +
+  geom_sf(data = states, fill = "grey96", color = "grey70", linewidth = 0.2) +
+
+  # background stations: small, thin outline, slightly transparent
+  geom_sf(data = filter(stations_sf, !Highlight),
+          aes(fill = MaxTemp),
+          shape = 21, color = "grey30", size = 3, stroke = 0.3, alpha = 1) +
+
+  # highlighted stations: larger, thick black outline, drawn on top
+  geom_sf(data = filter(stations_sf, Highlight),
+          aes(fill = MaxTemp),
+          shape = 24, color = "black", size = 4.5, stroke = 1, alpha = 1) +
+
+  # labels for highlighted stations only
+  geom_sf_text(data = filter(stations_sf, Highlight),
+               aes(label = Station),
+               size = 2.5, fontface = "bold",
+               nudge_x = 50000,    # positive = right
+               nudge_y = 50000,     # positive = up
+               hjust = 0, vjust = 0) + # anchors the text's bottom-right corner at the nudged spot 
+
+  scale_fill_distiller(
+   palette = "RdPu",       # any Brewer palette name
+   direction = 1,
+   name = "Max Temp (°F)",
+   limits = c(48, 90),
+   breaks = seq(50, 90, by = 10),
+   labels = function(x) paste0(x, "°")
+  ) +
+  coord_sf(crs = st_crs(5070)) +
+  theme_void()
+```
+
+## plot of min temperature geographically
+
+```{r}
+ggplot() +
+  geom_sf(data = states, fill = "grey96", color = "grey70", linewidth = 0.2) +
+
+  # background stations: small, thin outline, slightly transparent
+  geom_sf(data = filter(stations_sf, !Highlight),
+          aes(fill = MinTemp),
+          shape = 21, color = "grey30", size = 3, stroke = 0.3, alpha = 1) +
+
+  # highlighted stations: larger, thick black outline, drawn on top
+  geom_sf(data = filter(stations_sf, Highlight),
+          aes(fill = MinTemp),
+          shape = 24, color = "black", size = 4.5, stroke = 1, alpha = 1) +
+
+  # labels for highlighted stations only
+  geom_sf_text(data = filter(stations_sf, Highlight),
+               aes(label = Station),
+               size = 2.5, fontface = "bold",
+               nudge_x = 50000,    # positive = right
+               nudge_y = 50000,     # positive = up
+               hjust = 0, vjust = 0) + # anchors the text's bottom-right corner at the nudged spot 
+
+  scale_fill_distiller(
+   palette = "YlGnBu",       # any Brewer palette name
+   name = "Min Temp (°F)",
+   limits = c(29, 74),
+   breaks = seq(30, 70, by = 10),
+   labels = function(x) paste0(x, "°")
+  ) +
+  coord_sf(crs = st_crs(5070)) +
+  theme_void()
+```
+
+# Now going to start looking at some of the covariates
+
+## Events
+
+I think Events would be more informative if we broke up the dashes and added an
+indicator variable for each of the events
+
+```{r}
+events_table <- weather_long %>%
+  count(Events, sort = TRUE, name = "n_rows")
+
+print(events_table, n = Inf)
+```
+
+```{r}
+events <- c("Fog", "Hail", "Rain", "Snow", "Thunderstorm", "Tornado")
+
+for (e in events) {
+  weather_long[[e]] <- as.integer(grepl(e, weather_long$Events, fixed = TRUE))
+}
+# Days with no event: str_detect gives NA when Events is NA, so make those 0
+weather_long <- weather_long %>%
+  mutate(across(all_of(events), ~ replace_na(.x, 0L)))
+
+weather_long$Events <- NULL
+```
+
+## Wind Direction
+
+Need to get more info if this should be reclassified as 359 or it is NA - I think it is NA
+
+```{r}
+sum(weather_long$WindDirDegrees < 0, na.rm = TRUE)
+weather_long$WindDirDegrees[weather_long$WindDirDegrees == -1] <- NA
+```
+
+```{r}
+wind <- weather_long %>%
+  mutate(
+    WindDir   = ifelse(WindDirDegrees < 0, NA, WindDirDegrees %% 360),
+    Highlight = Station %in% highlight
+  ) %>%
+  filter(!is.na(WindDir))
+
+# Bin into 16 compass sectors (22.5° wide, centered on N, NNE, NE, ...)
+rose_data <- wind %>%
+  mutate(sector = floor(((WindDir + 11.25) %% 360) / 22.5) * 22.5) %>%
+  count(Station, Highlight, sector) %>%
+  group_by(Station) %>%
+  mutate(prop = n / sum(n)) %>%
+  ungroup()
+```
+
+```{r}
+rose_theme <- list(
+  coord_polar(start = 0),
+  scale_x_continuous(limits = c(-11.25, 348.75),
+                     breaks = c(0, 90, 180, 270),
+                     labels = c("N", "E", "S", "W")),
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)),
+  theme_minimal(),
+  theme(axis.title = element_blank(),
+        axis.text.y = element_text(size = 6),
+        axis.text.x = element_text(size = 8, face = "bold"),
+        strip.text = element_text(face = "bold"))
+)
+
+rose_data %>%
+  filter(Highlight) %>%
+  ggplot(aes(sector, prop)) +
+  geom_col(width = 22.5, fill = "cornflowerblue", color = "white", linewidth = 0.2) +
+  facet_wrap(~ Station, ncol = 5) +
+  labs(title = "Wind Direction by Airport (Airports in Test Data)",
+       subtitle = "Share of Days by Compass Sector") +
+  rose_theme
+```
+
+```{r}
+wind_summary <- wind %>%
+  mutate(rad = WindDir * pi / 180) %>%
+  group_by(Station, Highlight) %>%
+  summarise(
+    MeanDir = (atan2(mean(sin(rad)), mean(cos(rad))) * 180 / pi) %% 360,
+    R       = sqrt(mean(sin(rad))^2 + mean(cos(rad))^2),   # 0 = all directions equally, 1 = always the same direction
+    .groups = "drop"
+  )
+
+ggplot(wind_summary, aes(MeanDir, R)) +
+  geom_point(data = filter(wind_summary, !Highlight),
+             color = "grey60", size = 2, alpha = 0.8) +
+  geom_point(data = filter(wind_summary, Highlight),
+             color = "black", fill = "cornflowerblue", shape = 21, size = 3.5, stroke = 0.8) +
+  geom_text(data = filter(wind_summary, Highlight), aes(label = Station),
+            size = 3, fontface = "bold", vjust = -1) +
+  scale_x_continuous(limits = c(0, 360), breaks = seq(0, 360, 45),
+                     labels = c("N", "NE", "E", "SE", "S", "SW", "W", "NW", "N")) +
+  labs(x = "Prevailing wind direction (circular mean)",
+       y = "Directional consistency (0 to 1)") +
+  theme_minimal()
+```
+
+## Cloud Cover
+
+Assuming 0-8 scale, there is one 3.5, one 5.5, two 6.5 so we will round those up
+
+```{r}
+unique(weather_long$CloudCover)
+```
+
+```{r}
+weather_long$CloudCover <- ceiling(weather_long$CloudCover)
+weather_long$CloudCover[weather_long$CloudCover < 0 | weather_long$CloudCover > 8] <- NA
+```
+
+```{r}
+cloud <- weather_long %>%
+  mutate(
+    CloudCover = ifelse(CloudCover < 0 | CloudCover > 8, NA, CloudCover),
+    Highlight  = Station %in% highlight
+  ) %>%
+  filter(!is.na(CloudCover))
+
+cloud %>%
+  filter(Highlight) %>%
+  count(Station, CloudCover) %>%
+  group_by(Station) %>%
+  mutate(prop = n / sum(n)) %>%
+  ungroup() %>%
+  ggplot(aes(CloudCover, prop)) +
+  geom_col(fill = "cornflowerblue", width = 0.8) +
+  facet_wrap(~ Station, ncol = 5) +
+  scale_x_continuous(breaks = c(0, 4, 8)) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  labs(title = "Cloud Cover by Airport (Airports in Test Data)",
+       x = "Cloud Cover", y = "Proportion of Days") +
+  theme_minimal() +
+  theme(strip.text = element_text(face = "bold"))
+```
+
+Option: if Cloud Cover ends up not being helpful, we can try to classify clear and overcast days as indicator variables
+
+```{r}
+cloud_summary <- cloud %>%
+  group_by(Station, Highlight) %>%
+  summarise(
+    Mean        = mean(CloudCover),
+    Median      = median(CloudCover),
+    PctClear    = 100 * mean(CloudCover <= 1),   # mostly clear days
+    PctOvercast = 100 * mean(CloudCover >= 7),   # mostly overcast days
+    .groups = "drop"
+  )
+
+ggplot(cloud_summary, aes(PctClear, PctOvercast)) +
+  geom_point(data = filter(cloud_summary, !Highlight),
+             color = "grey60", size = 2, alpha = 0.8) +
+  geom_point(data = filter(cloud_summary, Highlight),
+             color = "black", fill = "cornflowerblue", shape = 21, size = 3.5, stroke = 0.8) +
+  geom_text(data = filter(cloud_summary, Highlight), aes(label = Station),
+            size = 3, fontface = "bold", vjust = -1) +
+  labs(x = "% of Days Mostly Clear (0 to 1)",
+       y = "% of days Mostly Overcast (7 to 8)") +
+  theme_minimal()
+```
+
+```{r}
+cloud_summary %>%
+  arrange(Highlight) %>%   
+  ggplot(aes(x = reorder(Station, Mean), y = Mean, color = Highlight)) +
+  geom_point(size = 2) +
+  scale_color_manual(values = c(`FALSE` = "grey60", `TRUE` = "cornflowerblue"),
+                     labels = c("Other Airports", "Airports in Test Set"), name = NULL) +
+  scale_x_discrete(labels = function(x) ifelse(x %in% highlight, x, "")) +
+  labs(x = NULL, y = "Mean Cloud Cover") +
+  coord_flip() +
+  theme_minimal() +
+  theme(
+    axis.text.y = element_text(size = 8),
+    axis.ticks.y = element_blank(),
+    legend.position = "top"
+  )
+```
+
+## Precipitation
+
+LCK has 0 every day for precipitation 
+
+```{r}
+weather_long$PrecipitationIn[weather_long$PrecipitationIn == 999] <- NA
+```
+
+```{r}
+precip <- weather_long %>%
+  mutate(
+    PrecipitationIn = ifelse(PrecipitationIn >= 100, NA, PrecipitationIn),  # drop the 999 code
+    Highlight = Station %in% highlight
+  ) %>%
+  filter(Station != "LCK")                                                 # no usable precipitation data
+
+# Per station
+station_precip <- precip %>%
+  group_by(Station, Highlight) %>%
+  summarise(
+    Days      = sum(!is.na(PrecipitationIn)),
+    TotalIn   = sum(PrecipitationIn, na.rm = TRUE),
+    AnnualIn  = TotalIn / (Days / 365.25),                      # average inches per year
+    PctWet    = 100 * mean(PrecipitationIn > 0, na.rm = TRUE),  # % days with measurable precipitation
+    PctHeavy  = 100 * mean(PrecipitationIn >= 1, na.rm = TRUE), # % days with 1 inch or more
+    MaxDayIn  = max(PrecipitationIn, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(AnnualIn))
+
+station_precip %>%
+  arrange(Highlight) %>%                      # FALSE (gray) first, TRUE (blue) last
+  ggplot(aes(x = reorder(Station, AnnualIn), y = AnnualIn, color = Highlight)) +
+  geom_point(size = 2) +
+  scale_color_manual(values = c(`FALSE` = "grey60", `TRUE` = "cornflowerblue"),
+                     c("Other Airports", "Airports in Test Set"), name = NULL) +
+  scale_x_discrete(labels = function(x) ifelse(x %in% highlight, x, "")) +
+  labs(x = NULL, y = "Average Annual Precipitation (inches)") +
+  coord_flip() +
+  theme_minimal() +
+  theme(axis.ticks.y = element_blank(), legend.position = "top")
+```
+
+## Gust Speed
+
+there's some really high gust days and days where the gust and wind do not align well - what to do?
+
+```{r}
+gust <- weather_long %>%
+  mutate(
+    Gust  = ifelse(Max.Gust.SpeedMPH >= 999, NA, Max.Gust.SpeedMPH),   # drop the 1000 code
+    Wind  = ifelse(Max.Wind.SpeedMPH >= 999, NA, Max.Wind.SpeedMPH),
+    Year  = as.integer(format(Date, "%Y")),
+    Month = as.integer(format(Date, "%m")),
+    Highlight = Station %in% highlight
+  ) %>%
+  arrange(Station, Date) %>%
+  group_by(Station) %>%
+  mutate(
+    Neighbor = pmax(lag(Gust), lead(Gust), na.rm = TRUE)   # larger of the day before / after
+  ) %>%
+  group_by(Station, Month) %>%                              # compare to the same station and month (seasonality)
+  mutate(
+    LogG = log1p(Gust),
+    Z    = (LogG - median(LogG, na.rm = TRUE)) /
+           pmax(1.4826 * mad(LogG, na.rm = TRUE), 0.1)      # robust z-score on the log scale
+  ) %>%
+  ungroup() %>%
+  mutate(
+    Implausible = Gust > 150,                               # physically suspect
+    ZeroGust    = Gust == 0 & Wind > 0,                     # zero gust on a windy day
+    GustBelowWind = Gust < Wind,                            # gust lower than max sustained wind
+    Spike       = Gust > 2 * Neighbor & Gust - Neighbor >= 25,   # sudden one-day jump
+    HighZ       = Z > 5                                     # unusually high for that station and month
+  )
+
+# How many rows does each check flag?
+gust %>% summarise(across(c(Implausible, ZeroGust, GustBelowWind, Spike, HighZ),
+                          ~ sum(.x, na.rm = TRUE)))
+
+# Look at the flagged rows (most extreme first)
+anomalies <- gust %>%
+  filter(Implausible %in% TRUE | ZeroGust %in% TRUE | GustBelowWind %in% TRUE |
+         Spike %in% TRUE | HighZ %in% TRUE) %>%
+  select(Station, Date, Gust, Wind, Z, Implausible, ZeroGust, GustBelowWind, Spike, HighZ) %>%
+  arrange(desc(Gust))
+
+head(anomalies, 30)
+
+# Which stations have the most flags?
+anomalies %>% count(Station, sort = TRUE) %>% head(15)
+```
+```{r}
+st <- "BZN"   # change to any station
+
+gust %>% filter(Station == st) %>%
+  ggplot(aes(Date, Gust)) +
+  geom_line(color = "grey60", linewidth = 0.3) +
+  geom_point(data = ~ filter(.x, HighZ | Spike | Implausible), color = "cornflowerblue", size = 1.5) +
+  labs(title = paste("Max gust speed:", st), y = "Max gust (mph)") +
+  theme_minimal()
+```
+
+```{r}
+month_med <- gust %>%
+  group_by(Station, Highlight, Month) %>%
+  summarise(Median = median(Gust, na.rm = TRUE), .groups = "drop")
+
+ggplot(month_med, aes(Month, Median, group = Station)) +
+  geom_line(data = filter(month_med, !Highlight), color = "grey80", linewidth = 0.3) +
+  geom_line(data = filter(month_med, Highlight), aes(color = Station), linewidth = 0.8) +
+  scale_x_continuous(breaks = 1:12, labels = month.abb) +
+  labs(y = "Median daily max gust (mph)", x = NULL) +
+  theme_minimal()
+```
+
+```{r}
+idx <- which(weather_long$Mean.Wind.SpeedMPH > weather_long$Max.Wind.SpeedMPH)
+suspect <- weather_long[idx,]
+```
+
+## visibility
+
+fantastic
+fine if treating as numeric, if categorical may want to round the .5 viz days up
+lots of days at 10 for max viz, don't know how informative this var will be
+
+```{r}
+bad_vis <- weather_long %>%
+  mutate(row = row_number()) %>%
+  filter(Min.VisibilityMiles > Mean.VisibilityMiles | Max.VisibilityMiles < Mean.VisibilityMiles) %>%
+  mutate(problem = case_when(
+    Min.VisibilityMiles > Max.VisibilityMiles  ~ "min > max",
+    Min.VisibilityMiles > Mean.VisibilityMiles ~ "min > mean",
+    Max.VisibilityMiles < Mean.VisibilityMiles ~ "max < mean"
+  )) %>%
+  select(row, Date, Station, Min.VisibilityMiles, Mean.VisibilityMiles, Max.VisibilityMiles, problem)
+
+bad_vis
+bad_vis %>% count(problem)
+bad_vis %>% count(Station, sort = TRUE) 
+```
+
+## sea level pressure
+
+no issues here - histograms look fine
+
+```{r}
+bad_sea <- weather_long %>%
+  mutate(row = row_number()) %>%
+  filter(Min.Sea.Level.PressureIn > Mean.Sea.Level.PressureIn | Max.Sea.Level.PressureIn < Mean.Sea.Level.PressureIn) %>%
+  mutate(problem = case_when(
+    Min.Sea.Level.PressureIn > Max.Sea.Level.PressureIn  ~ "min > max",
+    Min.Sea.Level.PressureIn > Mean.Sea.Level.PressureIn ~ "min > mean",
+    Max.Sea.Level.PressureIn < Mean.Sea.Level.PressureIn ~ "max < mean"
+  )) %>%
+  select(row, Date, Station, Min.Sea.Level.PressureIn, Mean.Sea.Level.PressureIn, Max.Sea.Level.PressureIn, problem)
+
+bad_sea
+bad_sea %>% count(problem)
+bad_sea %>% count(Station, sort = TRUE) 
+```
+
+## humidity
+
+```{r}
+bad_hum <- weather_long %>%
+  mutate(row = row_number()) %>%
+  filter(Min.Humidity > Mean.Humidity | Max.Humidity < Mean.Humidity) %>%
+  mutate(problem = case_when(
+    Min.Humidity > Max.Humidity  ~ "min > max",
+    Min.Humidity > Mean.Humidity ~ "min > mean",
+    Max.Humidity < Mean.Humidity ~ "max < mean"
+  )) %>%
+  select(row, Date, Station, Min.Humidity, Mean.Humidity, Max.Humidity, problem)
+
+bad_hum
+bad_hum %>% count(problem)
+bad_hum %>% count(Station, sort = TRUE) 
+```
+
+## dew point
+
+```{r}
+bad_dew <- weather_long %>%
+  mutate(row = row_number()) %>%
+  filter(Min.Dew.PointF > Mean.Dew.PointF | Max.Dew.PointF < Mean.Dew.PointF) %>%
+  mutate(problem = case_when(
+    Min.Dew.PointF > Max.Dew.PointF  ~ "min > max",
+    Min.Dew.PointF > Mean.Dew.PointF ~ "min > mean",
+    Max.Dew.PointF < Mean.Dew.PointF ~ "max < mean"
+  )) %>%
+  select(row, Date, Station, Min.Dew.PointF, Mean.Dew.PointF, Max.Dew.PointF, problem)
+
+bad_dew
+bad_dew %>% count(problem)
+bad_dew %>% count(Station, sort = TRUE) 
+```
+
+```{r}
+summary(weather_long$Min.Dew.PointF)
+```
+
