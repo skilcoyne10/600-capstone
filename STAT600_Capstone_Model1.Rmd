@@ -335,10 +335,36 @@ pairs(weather_quant_NArm)
 weather_cor <- cor(weather_quant_NArm)
 corrplot(weather_cor)
 ```
+Pretty version: 
 
 ```{r}
 # Temperature and dew point almost perfectly correlated
 # Humidity and visibility moderately correlated -- other pairwise correlations fairly weak
+library(corrplot)
+
+nice_names <- c(
+  Mean.TemperatureF         = "Temperature",
+  Mean.Dew.PointF           = "Dew Point",
+  Mean.Humidity             = "Humidity",
+  Mean.Sea.Level.PressureIn = "Sea-level Pressure",
+  Mean.VisibilityMiles      = "Visibility",
+  Mean.Wind.SpeedMPH        = "Wind Speed",
+  PrecipitationIn           = "Precipitation",
+  WindDirDegrees            = "Wind Direction"
+)
+
+cor_nice <- weather_cor
+dimnames(cor_nice) <- list(nice_names[rownames(cor_nice)], nice_names[colnames(cor_nice)])
+
+p_corr <- corrplot(cor_nice,
+         method = "color", type = "lower", diag = FALSE,
+         order = "hclust",                       # puts related variables next to each other
+         col = COL2("RdBu", 200),                # red = negative, blue = positive
+         addCoef.col = "grey15", number.cex = 0.75, number.digits = 2,
+         addgrid.col = "white",
+         tl.col = "black", tl.srt = 45, tl.cex = 0.85, cl.cex = 0.75,
+         mar = c(0, 0, 2, 0)) + 
+  theme(text = element_text(face = "bold"))
 ```
 
 ```{r}
@@ -455,6 +481,48 @@ fitted1 <- lm(detroit_df$Mean.TemperatureF~season_basis(detroit_df$Date,6))
 plot(detroit_df$Mean.TemperatureF)
 lines(fitted1$fitted.values, col="red")
 ```
+
+```{r}
+dtw_all <- wx %>%
+  filter(Station == "DTW") %>%
+  arrange(Date) %>%
+  mutate(seasonal = as.numeric(cbind(1, season_basis(Date, 6)) %*% coef(fitted1)),
+         period   = ifelse(year(Date) == 2014, "2014 (validation)", "2005-2013 (training)"))
+
+start_2014 <- as.Date("2014-01-01")
+end_2014   <- max(dtw_all$Date) + 1
+
+p_dtw_season <- ggplot(dtw_all, aes(Date)) +
+  annotate("rect", xmin = start_2014, xmax = end_2014, ymin = -Inf, ymax = Inf,
+           fill = "steelblue", alpha = 0.08) +
+  geom_vline(xintercept = start_2014, linetype = "dashed", color = "grey40") +
+  annotate("text", x = start_2014 + 182, y = Inf, label = "2014\nvalidation",
+           vjust = 1.3, fontface = "bold", size = 3.5, color = "steelblue4") +
+  geom_point(aes(y = Mean.TemperatureF, color = period), size = 0.6, alpha = 0.4) +
+  geom_line(data = filter(dtw_all, Date <  start_2014), aes(y = seasonal),
+            color = "firebrick", linewidth = 1) +
+  geom_line(data = filter(dtw_all, Date >= start_2014), aes(y = seasonal),
+            color = "firebrick", linewidth = 1, linetype = "22") +
+  scale_color_manual(values = c("2005-2013 (training)" = "grey30",
+                                "2014 (validation)"    = "steelblue"), name = NULL) +
+  guides(color = guide_legend(override.aes = list(size = 2.5, alpha = 1))) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y", expand = expansion(mult = 0.01)) +
+  scale_y_continuous(labels = function(x) paste0(x, "°")) +
+  labs(x = NULL, y = "Mean temperature (°F)",
+       title = "Detroit (DTW): Daily Mean Temperature and Fitted Seasonal Curve",
+       subtitle = "Curve fit on 2005-2013 (solid) and extended into 2014 (dashed)") +
+  theme_minimal(base_size = 17) +
+  theme(plot.title       = element_text(face = "bold"),
+        axis.text        = element_text(face = "bold"),
+        axis.title       = element_text(face = "bold"),
+        legend.text      = element_text(face = "bold"),
+        legend.position  = "bottom",
+        panel.grid.minor = element_blank())
+
+p_dtw_season
+ggsave("figures/dtw_seasonal_fit.png", p_dtw_season, width = 13, height = 5.6, dpi = 300, bg = "white")
+```
+
 
 ```{r}
 ## Los Angeles
