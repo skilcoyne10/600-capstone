@@ -381,6 +381,93 @@ ggplot(plot_data, aes(term, estimate, colour = region, group = airport)) +
   plot_theme +
   theme(axis.text.x = element_text(angle = 45, hjust = 1))
 
+## plot c1 and s1 by region
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(stringr)
+
+# ---- Regions and colors ----
+region_colors <- c(
+  West                    = "#285EA8",
+  Plains                  = "#B84618",
+  Great_Lakes_Ohio_Valley = "#147562",
+  Southeast               = "#9B4277",
+  Northeast_Mid_Atlantic  = "#805B14"
+)
+
+region_labels <- c(
+  West                    = "West",
+  Plains                  = "Plains",
+  Great_Lakes_Ohio_Valley = "Great Lakes / Ohio Valley",
+  Southeast               = "Southeast",
+  Northeast_Mid_Atlantic  = "Northeast / Mid-Atlantic"
+)
+# wrapped versions for the side strips, so long names don't eat the plot width
+region_strip <- setNames(str_wrap(region_labels, 12), names(region_labels))
+
+region_map <- c(LAX = "West", SFO = "West", SEA = "West", SLC = "West", ABQ = "West",
+                DEN = "Plains", DFW = "Plains",
+                DLH = "Great_Lakes_Ohio_Valley", DTW = "Great_Lakes_Ohio_Valley",
+                LAN = "Great_Lakes_Ohio_Valley", TVC = "Great_Lakes_Ohio_Valley",
+                ATL = "Southeast", EYW = "Southeast",
+                BOS = "Northeast_Mid_Atlantic", IAD = "Northeast_Mid_Atlantic")
+
+tv0 <- "Mean.TemperatureF"
+
+missing_region <- setdiff(test_airports, names(region_map))
+if (length(missing_region)) stop("No region for: ", paste(missing_region, collapse = ", "))
+
+# ---- c1 and s1, with standard errors, for each test airport ----
+get_cs <- function(st) {
+  f  <- mod$fits[[st]][[tv0]]
+  b  <- coef(f)[c("c1", "s1")]
+  se <- sqrt(diag(vcov(f)))[c("c1", "s1")]
+  tibble(Station = st, coef = c("c1", "s1"), value = unname(b), se = unname(se))
+}
+
+cs_df <- bind_rows(lapply(test_airports, get_cs)) %>%
+  mutate(Region = factor(region_map[Station], levels = names(region_colors)),
+         coef   = factor(coef, levels = c("c1", "s1")),
+         lo     = value - 2 * se,
+         hi     = value + 2 * se)
+
+# order airports: by region, then by their c1 value within the region (top to bottom)
+station_order <- cs_df %>%
+  filter(coef == "c1") %>%
+  arrange(Region, desc(value)) %>%
+  pull(Station)
+cs_df$Station <- factor(cs_df$Station, levels = rev(station_order))
+
+# region mean, drawn as a dashed line inside each region's panel
+region_means <- cs_df %>%
+  group_by(Region, coef) %>%
+  summarise(mean_value = mean(value), .groups = "drop")
+
+# ---- Plot ----
+p_cs_region <- ggplot(cs_df, aes(value, Station, color = Region)) +
+  geom_vline(xintercept = 0, color = "grey50") +
+  geom_vline(data = region_means, aes(xintercept = mean_value, color = Region),
+             linetype = "dashed", linewidth = 0.6, show.legend = FALSE) +
+  geom_pointrange(aes(xmin = lo, xmax = hi), size = 0.9, linewidth = 1.3) +
+  scale_color_manual(values = region_colors, guide = "none") +
+  facet_grid(Region ~ coef, scales = "free", space = "free_y", switch = "y",
+             labeller = labeller(Region = region_strip)) +
+  labs(x = "Coefficient (°F), ± 2 SE", y = NULL) +
+  theme_minimal(base_size = 22) +
+  theme(axis.text          = element_text(face = "bold"),
+        axis.title         = element_text(face = "bold"),
+        strip.text.x       = element_text(face = "bold", hjust = 0),
+        strip.text.y.left  = element_text(face = "bold", angle = 0, hjust = 1),
+        strip.placement    = "outside",
+        panel.border       = element_rect(color = "grey85", fill = NA),
+        panel.spacing.x    = unit(2, "lines"),
+        panel.spacing.y    = unit(0.4, "lines"))
+
+p_cs_region
+ggsave("figures/c1_s1_by_region.png", p_cs_region,
+       width = 13, height = 2 + 0.6 * length(test_airports), dpi = 300, bg = "white")
+
 ## plot rmse by month (slide 18)
 
 plot_rmse_by_month <- function(sc, pred_col = "pred", title = "") {
