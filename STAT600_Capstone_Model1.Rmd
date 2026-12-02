@@ -790,7 +790,7 @@ plot(bos_dew_range, resid3)
 plot(detroit_df$Mean.Humidity, resid1)
 plot(lax_df$Mean.Humidity, resid2)
 plot(bos_df$Mean.Humidity, resid3)
-
+plot(atl_df$Mean.Humidity, resid4)
 # Uncorrelated for all 3
 ```
 
