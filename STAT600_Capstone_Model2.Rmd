@@ -517,7 +517,7 @@ decomp_yr_sv <- filter(decomp_sv, year(Date) == year0_sv)
 
 # The full picture: observed temps, normal curve mu, and mu +/- 1 and 2 sigma
 ```{r}
-ggplot(decomp_yr_sv, aes(Date)) +
+conf_int <- ggplot(decomp_yr_sv, aes(Date)) +
   geom_ribbon(aes(ymin = mu - 2 * sigma, ymax = mu + 2 * sigma), fill = "steelblue", alpha = 0.12) +
   geom_ribbon(aes(ymin = mu - sigma,     ymax = mu + sigma),     fill = "steelblue", alpha = 0.22) +
   geom_point(aes(y = temp), size = 0.9, color = "grey35") +
@@ -526,7 +526,10 @@ ggplot(decomp_yr_sv, aes(Date)) +
   labs(x = NULL, y = "Temperature (°F)",
        title = paste0(st0_sv, " ", year0_sv, ": temp = mu(date) + sigma(date) x z"),
        subtitle = "Red line = mu (normal for the date); dark band = mu +/- 1 sigma; light band = mu +/- 2 sigma") +
-  theme_minimal()
+  theme_minimal(base_size = 17)
+
+conf_int
+ggsave("figures/conf_int.png", conf_int, width = 15, height = 8, dpi = 300, bg = "white")
 ```
 
 Bands are wider in winter! 
@@ -702,4 +705,5 @@ plot_rmse_season_sv <- function(s) {
 plot_rmse_season_sv("Winter (Dec-Feb)")
 plot_rmse_season_sv("Summer (Jun-Aug)")
 ```
+
 
