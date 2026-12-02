@@ -1,7 +1,42 @@
 library(dplyr)
 library(tidyr)
 library(ggplot2)
+library(corrplot)
+library(sf)
 
+# Run Model1 and Model2 scripts before running this script. 
+# This creates most of the plots used in the presentation. 
+# It is separated out from the model-building code to make it a little less dense.
+# Many of these plots exist in the model-building scripts, just in more
+# investigative forms
+
+## correlation plot
+nice_names <- c(
+  Mean.TemperatureF         = "Temperature",
+  Mean.Dew.PointF           = "Dew Point",
+  Mean.Humidity             = "Humidity",
+  Mean.Sea.Level.PressureIn = "Sea-level Pressure",
+  Mean.VisibilityMiles      = "Visibility",
+  Mean.Wind.SpeedMPH        = "Wind Speed",
+  PrecipitationIn           = "Precipitation",
+  WindDirDegrees            = "Wind Direction"
+)
+
+cor_nice <- weather_cor
+dimnames(cor_nice) <- list(nice_names[rownames(cor_nice)], nice_names[colnames(cor_nice)])
+
+p_corr <- corrplot(cor_nice,
+                   method = "color", type = "lower", diag = FALSE,
+                   order = "hclust",                       # puts related variables next to each other
+                   col = COL2("RdBu", 200),                # red = negative, blue = positive
+                   addCoef.col = "grey15", number.cex = 0.75, number.digits = 2,
+                   addgrid.col = "white",
+                   tl.col = "black", tl.srt = 45, tl.cex = 0.85, cl.cex = 0.75,
+                   mar = c(0, 0, 2, 0)) + 
+  theme(text = element_text(face = "bold"))
+
+
+## 1. Temporal correlation across airports (slide 4)
 temp <- wx %>%
   transmute(
     Station = as.character(Station),
@@ -22,7 +57,6 @@ plot_theme <- theme_minimal(base_size = 14) +
     plot.margin = margin(18, 24, 16, 18)
   )
 
-# 1. Temporal correlation across airports
 max_lag <- 30
 
 temporal <- temp %>%
@@ -67,8 +101,9 @@ p_temporal <- ggplot(temporal, aes(lag, avg)) +
     y = "Pearson correlation"
   ) +
   plot_theme
+p_temporal
 
-# 2. Spatial correlation between airport pairs
+##  Spatial correlation between airport pairs (slide 4)
 stations <- intersect(sort(unique(temp$Station)), rownames(D))
 
 wide <- temp %>%
@@ -136,6 +171,171 @@ p_spatial_resid <- ggplot(spatial_resid, aes(km, rho)) +
 
 print(p_spatial_resid)
 
+## detroit seasonal fit
+
+dtw_all <- wx %>%
+  filter(Station == "DTW") %>%
+  arrange(Date) %>%
+  mutate(seasonal = as.numeric(cbind(1, season_basis(Date, 6)) %*% coef(fitted1)),
+         period   = ifelse(year(Date) == 2014, "2014 (validation)", "2005-2013 (training)"))
+
+start_2014 <- as.Date("2014-01-01")
+end_2014   <- max(dtw_all$Date) + 1
+
+p_dtw_season <- ggplot(dtw_all, aes(Date)) +
+  annotate("rect", xmin = start_2014, xmax = end_2014, ymin = -Inf, ymax = Inf,
+           fill = "steelblue", alpha = 0.08) +
+  geom_vline(xintercept = start_2014, linetype = "dashed", color = "grey40") +
+  annotate("text", x = start_2014 + 182, y = Inf, label = "2014\nvalidation",
+           vjust = 1.3, fontface = "bold", size = 3.5, color = "steelblue4") +
+  geom_point(aes(y = Mean.TemperatureF, color = period), size = 0.6, alpha = 0.4) +
+  geom_line(data = filter(dtw_all, Date <  start_2014), aes(y = seasonal),
+            color = "firebrick", linewidth = 1) +
+  geom_line(data = filter(dtw_all, Date >= start_2014), aes(y = seasonal),
+            color = "firebrick", linewidth = 1, linetype = "22") +
+  scale_color_manual(values = c("2005-2013 (training)" = "grey30",
+                                "2014 (validation)"    = "steelblue"), name = NULL) +
+  guides(color = guide_legend(override.aes = list(size = 2.5, alpha = 1))) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y", expand = expansion(mult = 0.01)) +
+  scale_y_continuous(labels = function(x) paste0(x, "°")) +
+  labs(x = NULL, y = "Mean temperature (°F)",
+       title = "Detroit (DTW): Daily Mean Temperature and Fitted Seasonal Curve",
+       subtitle = "Curve fit on 2005-2013 (solid) and extended into 2014 (dashed)") +
+  theme_minimal(base_size = 17) +
+  theme(plot.title       = element_text(face = "bold"),
+        axis.text        = element_text(face = "bold"),
+        axis.title       = element_text(face = "bold"),
+        legend.text      = element_text(face = "bold"),
+        legend.position  = "bottom",
+        panel.grid.minor = element_blank())
+
+p_dtw_season
+ggsave("figures/dtw_seasonal_fit.png", p_dtw_season, width = 13, height = 5.6, dpi = 300, bg = "white")
+
+
+## acf and pacf for detroit
+
+plot_cf <- function(r, type = c("ACF", "PACF"), lag.max = 40, base_size = 15) {
+  type <- match.arg(type)
+  r    <- na.omit(as.numeric(r))
+  n    <- length(r)
+  ci   <- qnorm(0.975) / sqrt(n)                     # 95% white-noise band
+  
+  cf <- if (type == "ACF") acf(r, lag.max = lag.max, plot = FALSE)
+  else              pacf(r, lag.max = lag.max, plot = FALSE)
+  
+  df <- tibble(lag = as.numeric(cf$lag), value = as.numeric(cf$acf)) %>%
+    filter(lag > 0) %>%                              # drop lag 0 (always 1 for the ACF)
+    mutate(sig = abs(value) > ci)
+  
+  ggplot(df, aes(lag, value)) +
+    annotate("rect", xmin = -Inf, xmax = Inf, ymin = -ci, ymax = ci,
+             fill = "steelblue", alpha = 0.12) +
+    geom_hline(yintercept = 0, color = "grey40") +
+    geom_hline(yintercept = c(-ci, ci), linetype = "dashed", color = "steelblue", linewidth = 0.5) +
+    geom_segment(aes(xend = lag, yend = 0, color = sig), linewidth = 1.1) +
+    geom_point(aes(color = sig), size = 1.8) +
+    scale_color_manual(values = c(`TRUE` = "firebrick", `FALSE` = "grey55"),
+                       labels = c(`TRUE` = "Outside 95% band", `FALSE` = "Within band"),
+                       name = NULL) +
+    scale_x_continuous(breaks = seq(0, lag.max, 5), expand = expansion(add = 0.8)) +
+    labs(x = "Lag (days)", y = type) +
+    theme_minimal(base_size = base_size) +
+    theme(plot.title       = element_text(face = "bold"),
+          axis.text        = element_text(face = "bold"),
+          axis.title       = element_text(face = "bold"),
+          legend.text      = element_text(face = "bold"),
+          legend.position  = "bottom",
+          panel.grid.minor = element_blank())
+}
+
+p_acf_dtw  <- plot_cf(resid1, "ACF", base_size=16)
+p_pacf_dtw <- plot_cf(resid1, "PACF", base_size=16)
+
+p_acf_dtw
+p_pacf_dtw
+
+ggsave("figures/acf_dtw.png",  p_acf_dtw,  width = 7.5, height = 8, dpi = 300, bg = "white")
+ggsave("figures/pacf_dtw.png", p_pacf_dtw, width = 7.5, height = 8, dpi = 300, bg = "white")
+
+## nearest neighbors of test airports
+
+states <- st_as_sf(maps::map("state", plot = FALSE, fill = TRUE))
+
+test_sf <- coords %>%
+  left_join(summary_df, by = c("Station" = "airport")) %>%
+  filter(Station %in% test_airports) %>%
+  st_as_sf(coords = c("lon", "lat"), crs = 4326)
+
+p_nbr_map <- ggplot() +
+  geom_sf(data = states, fill = "grey96", color = "grey70", linewidth = 0.2) +
+  geom_sf(data = test_sf, aes(fill = airports_within_500km),
+          shape = 21, size = 6, color = "black", stroke = 0.8) +
+  ggrepel::geom_text_repel(data = test_sf,
+                           aes(label = Station, geometry = geometry),
+                           stat = "sf_coordinates", size = 4.5, fontface = "bold",
+                           min.segment.length = 0, box.padding = 0.6, seed = 600) +
+  scale_fill_distiller(palette = "RdYlGn", direction = 1,
+                       limits = c(0, max(test_sf$airports_within_500km)),
+                       breaks = scales::breaks_pretty(),
+                       name = "Airports\nwithin 500 km") +
+  coord_sf(crs = st_crs(5070)) +
+  theme_void(base_size = 17) +
+  theme(legend.title = element_text(face = "bold"),
+        legend.text  = element_text(face = "bold"),
+        legend.key.height = unit(1.5, "lines"))
+
+p_nbr_map
+ggsave("figures/test_airport_neighbors.png", p_nbr_map, width = 11, height = 7, dpi = 300, bg = "white")
+
+## detroit arma fit
+
+station <- "DTW"
+fit_det_mean <- fits[[station]][["Mean.TemperatureF"]]
+
+# Full 2005-2014 DTW series; apply the 2005-2013 model to all of it (no re-estimation)
+dtw_full <- full_series(filter(wx, Station == station), "Mean.TemperatureF")
+fit_det_all <- Arima(dtw_full$Mean.TemperatureF, model = fit_det_mean,
+                     xreg = season_basis(dtw_full$Date, 6))
+
+dtw_full <- dtw_full %>%
+  mutate(fitted = as.numeric(fitted(fit_det_all)),
+         period = ifelse(year(Date) == 2014, "2014 (validation)", "2005-2013 (training)"))
+
+start_2014 <- as.Date("2014-01-01")
+end_2014   <- max(dtw_full$Date) + 1
+
+p_dtw_arma <- ggplot(dtw_full, aes(Date)) +
+  annotate("rect", xmin = start_2014, xmax = end_2014, ymin = -Inf, ymax = Inf,
+           fill = "steelblue", alpha = 0.08) +
+  geom_vline(xintercept = start_2014, linetype = "dashed", color = "grey40", linewidth = 0.8) +
+  geom_point(aes(y = Mean.TemperatureF, color = period), size = 0.6, alpha = 0.4) +
+  geom_line(data = filter(dtw_full, Date <  start_2014), aes(y = fitted),
+            color = "firebrick", linewidth = 0.35) +
+  geom_line(data = filter(dtw_full, Date >= start_2014), aes(y = fitted),
+            color = "firebrick", linewidth = 0.35, linetype = "22") +
+  scale_color_manual(values = c("2005-2013 (training)" = "grey30",
+                                "2014 (validation)"    = "steelblue"), name = NULL) +
+  guides(color = guide_legend(override.aes = list(size = 4, alpha = 1))) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y", expand = expansion(mult = 0.01)) +
+  scale_y_continuous(labels = function(x) paste0(x, "°")) +
+  labs(x = NULL, y = "Mean temperature (°F)",
+       title = "Detroit (DTW): Daily Mean Temperature and Seasonal + ARMA(3,1) Fit",
+       subtitle = "One-day-ahead fit on 2005-2013 (solid) and out-of-sample in 2014 (dashed)") +
+  theme_minimal(base_size = 17) +
+  theme(plot.title       = element_text(face = "bold", size = rel(1.15)),
+        plot.subtitle    = element_text(size = rel(0.9)),
+        axis.text        = element_text(face = "bold"),
+        axis.title       = element_text(face = "bold"),
+        legend.text      = element_text(face = "bold"),
+        legend.position  = "bottom",
+        panel.grid.minor = element_blank())
+
+p_dtw_arma
+ggsave("figures/dtw_arma_fit.png", p_dtw_arma, width = 13, height = 4, dpi = 300, bg = "white")
+
+
+## plot seasonal coefficients by region (slide 12)
 
 region_airports <- list(
   West = "ABQ BFL BZN COS DEN EKO ELP EUG FLG GEG GJT LAS LAX OAK OLM PDX PHX RNO SAN SEA SFO SLC TUS",
@@ -181,6 +381,7 @@ ggplot(plot_data, aes(term, estimate, colour = region, group = airport)) +
   plot_theme +
   theme(axis.text.x = element_text(angle = 45, hjust = 1))
 
+## plot rmse by month (slide 18)
 
 plot_rmse_by_month <- function(sc, pred_col = "pred", title = "") {
   monthly_rmse <- sc %>%
@@ -236,3 +437,72 @@ plot_rmse_by_month(
   "Monthly RMSE (2014), days 16–20"
 )
 
+## rmse by month - detroit only
+
+plot_rmse_month_stn <- function(sc, st = "DTW", pred_col = "pred", base_size = 17) {
+  sc %>%
+    filter(Station == st) %>%
+    mutate(err    = actual - .data[[pred_col]],
+           target = factor(sub(".TemperatureF", "", v), levels = c("Max", "Min", "Mean"))) %>%
+    group_by(target, mo) %>%
+    summarise(rmse = sqrt(mean(err^2, na.rm = TRUE)), .groups = "drop") %>%
+    ggplot(aes(mo, rmse, color = target)) +
+    geom_line(linewidth = 1.2) +
+    geom_point(size = 3) +
+    scale_x_continuous(breaks = 1:12, labels = month.abb) +
+    scale_y_continuous(labels = function(x) paste0(x, "°")) +
+    scale_color_brewer(palette = "Set1") +
+    expand_limits(y = 0) +
+    labs(x = NULL, y = "RMSE (°F)") +
+    scale_colour_manual(
+      values = c(Min = "#3264A8", Mean = "#08786E", Max = "#B84A25")) +
+    theme_minimal(base_size = base_size) +
+    theme(axis.text        = element_text(face = "bold"),
+          axis.title       = element_text(face = "bold"),
+          legend.text      = element_text(face = "bold"),
+          legend.position  = "bottom",
+          panel.grid.minor = element_blank())
+}
+
+p_dtw_month <- plot_rmse_month_stn(sc, "DTW")
+p_dtw_month
+ggsave("figures/dtw_rmse_by_month.png", p_dtw_month, width = 8, height = 7, dpi = 300, bg = "white")
+
+## dtw days 16-20 rmse
+
+st0 <- "DTW"; tv0 <- "Mean.TemperatureF"
+
+dtw_val <- sc %>%
+  filter(Station == st0, v == tv0) %>%
+  mutate(x = mo + (h - 3) * 0.15) %>%                  # spread days 16-20 across each month slot
+  select(mo, h, x, Observed = actual, `Full model` = pred, `Seasonal + ARMA` = armax) %>%
+  pivot_longer(c(Observed, `Full model`, `Seasonal + ARMA`),
+               names_to = "series", values_to = "temp") %>%
+  mutate(series = factor(series, levels = c("Observed", "Seasonal + ARMA", "Full model")))
+
+p_dtw_1620 <- ggplot(dtw_val, aes(x, temp, color = series, group = interaction(series, mo))) +
+  annotate("rect", xmin = 1:12 - 0.38, xmax = 1:12 + 0.38, ymin = -Inf, ymax = Inf,
+           fill = "grey92", alpha = 0.7) +                       # one band per month
+  geom_line(aes(linetype = series), linewidth = 1) +
+  geom_point(aes(shape = series), size = 2.6) +
+  scale_color_manual(values = c("Observed"        = "steelblue",
+                                "Seasonal + ARMA" = "gray50",
+                                "Full model"      = "firebrick"), name = NULL) +
+  scale_linetype_manual(values = c("Observed" = "solid", "Seasonal + ARMA" = "22",
+                                   "Full model" = "solid"), name = NULL) +
+  scale_shape_manual(values = c("Observed" = 16, "Seasonal + ARMA" = 17, "Full model" = 15),
+                     name = NULL) +
+  scale_x_continuous(breaks = 1:12, labels = month.abb, expand = expansion(add = 0.2)) +
+  scale_y_continuous(labels = function(x) paste0(x, "°")) +
+  labs(x = "Days 16-20 of each month, 2014", y = "Mean temperature (°F)") +
+  theme_minimal(base_size = 17) +
+  theme(axis.text          = element_text(face = "bold"),
+        axis.title         = element_text(face = "bold"),
+        legend.text        = element_text(face = "bold"),
+        legend.position    = "bottom",
+        legend.key.width   = unit(2.5, "lines"),
+        panel.grid.minor   = element_blank(),
+        panel.grid.major.x = element_blank())
+
+p_dtw_1620
+ggsave("figures/dtw_2014_days16to20.png", p_dtw_1620, width = 13, height = 5.6, dpi = 300, bg = "white")

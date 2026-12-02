@@ -939,53 +939,6 @@ lines(fit_det_mean$fitted, col="red")
 ```
 
 ```{r}
-station <- "DTW"
-fit_det_mean <- fits[[station]][["Mean.TemperatureF"]]
-
-# Full 2005-2014 DTW series; apply the 2005-2013 model to all of it (no re-estimation)
-dtw_full <- full_series(filter(wx, Station == station), "Mean.TemperatureF")
-fit_det_all <- Arima(dtw_full$Mean.TemperatureF, model = fit_det_mean,
-                     xreg = season_basis(dtw_full$Date, 6))
-
-dtw_full <- dtw_full %>%
-  mutate(fitted = as.numeric(fitted(fit_det_all)),
-         period = ifelse(year(Date) == 2014, "2014 (validation)", "2005-2013 (training)"))
-
-start_2014 <- as.Date("2014-01-01")
-end_2014   <- max(dtw_full$Date) + 1
-
-p_dtw_arma <- ggplot(dtw_full, aes(Date)) +
-  annotate("rect", xmin = start_2014, xmax = end_2014, ymin = -Inf, ymax = Inf,
-           fill = "steelblue", alpha = 0.08) +
-  geom_vline(xintercept = start_2014, linetype = "dashed", color = "grey40", linewidth = 0.8) +
-  geom_point(aes(y = Mean.TemperatureF, color = period), size = 0.6, alpha = 0.4) +
-  geom_line(data = filter(dtw_full, Date <  start_2014), aes(y = fitted),
-            color = "firebrick", linewidth = 0.35) +
-  geom_line(data = filter(dtw_full, Date >= start_2014), aes(y = fitted),
-            color = "firebrick", linewidth = 0.35, linetype = "22") +
-  scale_color_manual(values = c("2005-2013 (training)" = "grey30",
-                                "2014 (validation)"    = "steelblue"), name = NULL) +
-  guides(color = guide_legend(override.aes = list(size = 4, alpha = 1))) +
-  scale_x_date(date_breaks = "1 year", date_labels = "%Y", expand = expansion(mult = 0.01)) +
-  scale_y_continuous(labels = function(x) paste0(x, "°")) +
-  labs(x = NULL, y = "Mean temperature (°F)",
-       title = "Detroit (DTW): Daily Mean Temperature and Seasonal + ARMA(3,1) Fit",
-       subtitle = "One-day-ahead fit on 2005-2013 (solid) and out-of-sample in 2014 (dashed)") +
-  theme_minimal(base_size = 17) +
-  theme(plot.title       = element_text(face = "bold", size = rel(1.15)),
-        plot.subtitle    = element_text(size = rel(0.9)),
-        axis.text        = element_text(face = "bold"),
-        axis.title       = element_text(face = "bold"),
-        legend.text      = element_text(face = "bold"),
-        legend.position  = "bottom",
-        panel.grid.minor = element_blank())
-
-p_dtw_arma
-ggsave("figures/dtw_arma_fit.png", p_dtw_arma, width = 13, height = 4, dpi = 300, bg = "white")
-```
-
-
-```{r}
 # LA
 
 fit_lax_mean <- fits[["LAX"]][["Mean.TemperatureF"]]
@@ -1566,37 +1519,6 @@ plot_rmse_by_month(sc, "armax", "Seasonal + ARMA only: RMSE by month, 2014")
 plot_rmse_by_month(cv_res, "pred", "RMSE by Month and Airport")
 ```
 
-```{r}
-plot_rmse_month_stn <- function(sc, st = "DTW", pred_col = "pred", base_size = 17) {
-  sc %>%
-    filter(Station == st) %>%
-    mutate(err    = actual - .data[[pred_col]],
-           target = factor(sub(".TemperatureF", "", v), levels = c("Max", "Min", "Mean"))) %>%
-    group_by(target, mo) %>%
-    summarise(rmse = sqrt(mean(err^2, na.rm = TRUE)), .groups = "drop") %>%
-    ggplot(aes(mo, rmse, color = target)) +
-    geom_line(linewidth = 1.2) +
-    geom_point(size = 3) +
-    scale_x_continuous(breaks = 1:12, labels = month.abb) +
-    scale_y_continuous(labels = function(x) paste0(x, "°")) +
-    scale_color_brewer(palette = "Set1") +
-    expand_limits(y = 0) +
-    labs(x = NULL, y = "RMSE (°F)") +
-        scale_colour_manual(
-      values = c(Min = "#3264A8", Mean = "#08786E", Max = "#B84A25")) +
-    theme_minimal(base_size = base_size) +
-    theme(axis.text        = element_text(face = "bold"),
-          axis.title       = element_text(face = "bold"),
-          legend.text      = element_text(face = "bold"),
-          legend.position  = "bottom",
-          panel.grid.minor = element_blank())
-}
-
-p_dtw_month <- plot_rmse_month_stn(sc, "DTW")
-p_dtw_month
-ggsave("figures/dtw_rmse_by_month.png", p_dtw_month, width = 8, height = 7, dpi = 300, bg = "white")
-```
-
 
 ```{r}
 # RMSE by year: LOYO CV folds (2005-2013) + 2014 validation year
@@ -1665,44 +1587,6 @@ rmse_by_day <- ggplot(rmse_year_h, aes(fold, rmse, color = model, shape = model,
 ggsave("figures/rmse_by_day.png", rmse_by_day, width = 20, height = 9, dpi = 300, bg = "white")
 ```
 
-```{r}
-st0 <- "DTW"; tv0 <- "Mean.TemperatureF"
-
-dtw_val <- sc %>%
-  filter(Station == st0, v == tv0) %>%
-  mutate(x = mo + (h - 3) * 0.15) %>%                  # spread days 16-20 across each month slot
-  select(mo, h, x, Observed = actual, `Full model` = pred, `Seasonal + ARMA` = armax) %>%
-  pivot_longer(c(Observed, `Full model`, `Seasonal + ARMA`),
-               names_to = "series", values_to = "temp") %>%
-  mutate(series = factor(series, levels = c("Observed", "Seasonal + ARMA", "Full model")))
-
-p_dtw_1620 <- ggplot(dtw_val, aes(x, temp, color = series, group = interaction(series, mo))) +
-  annotate("rect", xmin = 1:12 - 0.38, xmax = 1:12 + 0.38, ymin = -Inf, ymax = Inf,
-           fill = "grey92", alpha = 0.7) +                       # one band per month
-  geom_line(aes(linetype = series), linewidth = 1) +
-  geom_point(aes(shape = series), size = 2.6) +
-  scale_color_manual(values = c("Observed"        = "steelblue",
-                                "Seasonal + ARMA" = "gray50",
-                                "Full model"      = "firebrick"), name = NULL) +
-  scale_linetype_manual(values = c("Observed" = "solid", "Seasonal + ARMA" = "22",
-                                   "Full model" = "solid"), name = NULL) +
-  scale_shape_manual(values = c("Observed" = 16, "Seasonal + ARMA" = 17, "Full model" = 15),
-                     name = NULL) +
-  scale_x_continuous(breaks = 1:12, labels = month.abb, expand = expansion(add = 0.2)) +
-  scale_y_continuous(labels = function(x) paste0(x, "°")) +
-  labs(x = "Days 16-20 of each month, 2014", y = "Mean temperature (°F)") +
-  theme_minimal(base_size = 17) +
-  theme(axis.text          = element_text(face = "bold"),
-        axis.title         = element_text(face = "bold"),
-        legend.text        = element_text(face = "bold"),
-        legend.position    = "bottom",
-        legend.key.width   = unit(2.5, "lines"),
-        panel.grid.minor   = element_blank(),
-        panel.grid.major.x = element_blank())
-
-p_dtw_1620
-ggsave("figures/dtw_2014_days16to20.png", p_dtw_1620, width = 13, height = 5.6, dpi = 300, bg = "white")
-```
 # dig into day 16 
 
 ```{r}
