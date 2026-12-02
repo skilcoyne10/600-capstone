@@ -791,6 +791,50 @@ plot(detroit_df$Mean.Humidity, resid1)
 plot(lax_df$Mean.Humidity, resid2)
 plot(bos_df$Mean.Humidity, resid3)
 plot(atl_df$Mean.Humidity, resid4)
+
+airport_order <- c("Detroit (DTW)", "Los Angeles (LAX)",
+                   "Boston (BOS)", "Atlanta (ATL)")
+
+humidity_resid <- bind_rows(
+  tibble::tibble(airport = airport_order[1], humidity = detroit_df$Mean.Humidity, residual = resid1),
+  tibble::tibble(airport = airport_order[2], humidity = lax_df$Mean.Humidity, residual = resid2),
+  tibble::tibble(airport = airport_order[3], humidity = bos_df$Mean.Humidity, residual = resid3),
+  tibble::tibble(airport = airport_order[4], humidity = atl_df$Mean.Humidity, residual = resid4)
+) %>%
+  filter(is.finite(humidity), is.finite(residual)) %>%
+  mutate(airport = factor(airport, levels = airport_order))
+
+p_humidity <- ggplot(humidity_resid, aes(humidity, residual)) +
+  geom_hline(yintercept = 0, colour = "#8799A5", linetype = "dashed") +
+  geom_point(colour = "#3264A8", alpha = 0.20, size = 1.3) +
+  geom_smooth(
+    method = "loess", formula = y ~ x, span = 0.75, se = FALSE,
+    colour = "#08786E", linewidth = 1.15
+  ) +
+  facet_wrap(vars(airport), ncol = 2) +
+  scale_x_continuous(breaks = seq(0, 100, 20)) +
+  labs(
+    x = "Daily mean relative humidity (%)",
+    y = "Seasonal temperature residual (°F)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(size = 22, face = "bold", colour = "#183247",
+                              margin = margin(b = 14)),
+    plot.title.position = "plot",
+    strip.background = element_rect(fill = "#EDF3F6", colour = NA),
+    strip.text = element_text(face = "bold", colour = "#183247",
+                              margin = margin(7, 0, 7, 0)),
+    panel.border = element_rect(colour = "#D6E1E7", fill = NA),
+    panel.grid.minor = element_blank(),
+    panel.spacing = grid::unit(1.2, "lines"),
+    axis.title = element_text(face = "bold", colour = "#183247"),
+    plot.margin = margin(14, 20, 14, 14)
+  )
+
+p_humidity
+
+
 # Uncorrelated for all 3
 ```
 
@@ -814,6 +858,52 @@ plot(bos_df$Mean.Wind.SpeedMPH, resid3)
 plot(detroit_df$Mean.Sea.Level.PressureIn, resid1)
 plot(lax_df$Mean.Sea.Level.PressureIn, resid2)
 plot(bos_df$Mean.Sea.Level.PressureIn, resid3)
+plot(atl_df$Mean.Sea.Level.PressureIn, resid4)
+
+
+library(ggplot2)
+library(dplyr)
+
+airport_order <- c("Detroit (DTW)", "Los Angeles (LAX)",
+                   "Boston (BOS)", "Atlanta (ATL)")
+
+pressure_resid <- bind_rows(
+  tibble::tibble(airport = airport_order[1], pressure = detroit_df$Mean.Sea.Level.PressureIn, residual = resid1),
+  tibble::tibble(airport = airport_order[2], pressure = lax_df$Mean.Sea.Level.PressureIn, residual = resid2),
+  tibble::tibble(airport = airport_order[3], pressure = bos_df$Mean.Sea.Level.PressureIn, residual = resid3),
+  tibble::tibble(airport = airport_order[4], pressure = atl_df$Mean.Sea.Level.PressureIn, residual = resid4)
+) %>%
+  filter(is.finite(pressure), is.finite(residual)) %>%
+  mutate(airport = factor(airport, levels = airport_order))
+
+p_pressure <- ggplot(pressure_resid, aes(pressure, residual)) +
+  geom_hline(yintercept = 0, colour = "#8799A5", linetype = "dashed") +
+  geom_point(colour = "#3264A8", alpha = 0.20, size = 1.3) +
+  geom_smooth(
+    method = "loess", formula = y ~ x, span = 0.75, se = FALSE,
+    colour = "#08786E", linewidth = 1.15
+  ) +
+  facet_wrap(vars(airport), ncol = 2) +
+  labs(
+    x = "Daily mean sea-level pressure (inHg)",
+    y = "Seasonal temperature residual (°F)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(size = 22, face = "bold", colour = "#183247",
+                              margin = margin(b = 14)),
+    plot.title.position = "plot",
+    strip.background = element_rect(fill = "#EDF3F6", colour = NA),
+    strip.text = element_text(face = "bold", colour = "#183247",
+                              margin = margin(7, 0, 7, 0)),
+    panel.border = element_rect(colour = "#D6E1E7", fill = NA),
+    panel.grid.minor = element_blank(),
+    panel.spacing = grid::unit(1.2, "lines"),
+    axis.title = element_text(face = "bold", colour = "#183247"),
+    plot.margin = margin(14, 20, 14, 14)
+  )
+
+p_pressure
 ```
 
 ```{r}
