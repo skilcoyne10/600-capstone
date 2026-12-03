@@ -468,6 +468,85 @@ p_cs_region
 ggsave("figures/c1_s1_by_region.png", p_cs_region,
        width = 13, height = 2 + 0.6 * length(test_airports), dpi = 300, bg = "white")
 
+# ARMA Coefficients Plot (slide 14)
+
+arma_tab <- bind_rows(lapply(test_airports, function(st) bind_rows(lapply(targets, function(tv) {
+  f  <- mod$fits[[st]][[tv]]
+  se <- sqrt(diag(f$var.coef))
+  tibble(Station = st, target = tv, term = names(coef(f)), est = coef(f), se = se, z = est / se)
+}))))
+
+arma_tab %>% select(Station, target, term, est) %>%
+  pivot_wider(names_from = term, values_from = est) %>% print(n = Inf, width = Inf)
+
+region_tab <- tibble::tribble(
+  ~Station, ~region,
+  "SEA", "West", "SFO", "West", "LAX", "West",
+  "SLC", "West", "DEN", "West", "ABQ", "West",
+  "DFW", "Plains",
+  "DLH", "Great Lakes", "DTW", "Great Lakes",
+  "LAN", "Great Lakes", "TVC", "Great Lakes",
+  "ATL", "Southeast", "EYW", "Southeast",
+  "BOS", "Northeast", "IAD", "Northeast"
+)
+
+region_cols <- c("West"                      = "#2F5DA8",   # blue
+                 "Plains"                    = "#D2622A",   # orange
+                 "Great Lakes" = "#2E8B6E",   # green
+                 "Southeast"                 = "#9B3B7A",   # purple
+                 "Northeast"  = "#8B6914")   # brown
+
+arma_only <- arma_tab %>%
+  filter(target == "Mean.TemperatureF", term %in% c("ar1", "ar2", "ar3", "ma1")) %>%
+  mutate(Station = factor(Station, levels = stn_order))
+
+png("arma_coefs.png", width = 1600, height = 800, res = 120)
+
+p_arma <- ggplot(arma_only, aes(est, Station)) +
+  geom_vline(xintercept = 0, color = "grey60", linetype = "dashed") +
+  geom_pointrange(aes(xmin = est - 2*se, xmax = est + 2*se), color = "steelblue") +
+  facet_wrap(~ term, nrow = 1, scales = "free_x") +
+  labs(x = "Coefficient (±2 SE)", y = NULL, title = "ARMA(3,1) Coefficients by Airport") +
+  theme_minimal(base_size = 15) +
+  theme(plot.title = element_text(face = "bold"), strip.text = element_text(face = "bold"))
+
+# Nearest Neighbors DTW (slide 17)
+
+library(ggplot2); library(dplyr); library(tibble)
+library(ggrepel)   # install.packages(c("ggrepel", "maps")) if needed
+
+us <- map_data("state")
+
+png("dtw_neighbors.png", width = 900, height = 800, res = 120)
+
+plot_df <- tibble(Station = colnames(W), weight = W[st0, ]) %>%
+  left_join(coords, by = "Station") %>%
+  filter(weight > 0)                      # drop zero-weight stations
+
+ggplot() +
+  # US map underlay
+  geom_polygon(data = us, aes(long, lat, group = group),
+               fill = "grey95", color = "grey70", linewidth = 0.2) +
+  # stations: size AND color both encode weight
+  geom_point(data = arrange(plot_df, weight),   # draws big weights on top
+             aes(lon, lat, size = weight, color = weight), alpha = 0.8) +
+  # non-overlapping labels for the heavier stations only
+  geom_label_repel(data = filter(plot_df, weight > 0.02),
+                   aes(lon, lat, label = Station),
+                   size = 3.5, fontface = "bold",
+                   fill = alpha("white", 0.8), label.size = 0,
+                   box.padding = 0.5, point.padding = 0.3,
+                   min.segment.length = 0, max.overlaps = Inf,
+                   seed = 1) +
+  scale_color_viridis_c(option = "plasma", direction = -1, name = "Weight") +
+  scale_size_continuous(range = c(2, 10), guide = "none") +
+  coord_quickmap() +
+  labs(title = "DTW Nearest Neighbor Weights",
+       subtitle = "Weighted by Haversine Distances", x = NULL, y = NULL) +
+  theme_minimal()
+
+ggsave()
+
 ## plot rmse by month (slide 18)
 
 plot_rmse_by_month <- function(sc, pred_col = "pred", title = "") {
@@ -593,3 +672,4 @@ p_dtw_1620 <- ggplot(dtw_val, aes(x, temp, color = series, group = interaction(s
 
 p_dtw_1620
 ggsave("figures/dtw_2014_days16to20.png", p_dtw_1620, width = 13, height = 5.6, dpi = 300, bg = "white")
+
