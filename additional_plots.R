@@ -407,7 +407,7 @@ region_labels <- c(
 region_strip <- setNames(str_wrap(region_labels, 12), names(region_labels))
 
 region_map <- c(LAX = "West", SFO = "West", SEA = "West", SLC = "West", ABQ = "West",
-                DEN = "Plains", DFW = "Plains",
+                DEN = "West", DFW = "Plains",
                 DLH = "Great_Lakes_Ohio_Valley", DTW = "Great_Lakes_Ohio_Valley",
                 LAN = "Great_Lakes_Ohio_Valley", TVC = "Great_Lakes_Ohio_Valley",
                 ATL = "Southeast", EYW = "Southeast",
